@@ -66,6 +66,17 @@ Not possible beyond 0.13 mm. Its tab is 6.13 from F1 and 6.15 from RV1, and RV1 
 - **XIAO:** USB toward +x, on the silkscreen marks. Nothing keys the sockets. With the header cut to 6 and 2, one pin toward USB puts +5V on the XIAO's GND with no return, and its USB then stands 1.94 past the board edge, so it does not fit the box. One pin the other way gives it no power. Neither was tried.
 - **USB:** flash on the bench with no mains connected. The XIAO's USB opening sits 0.6 from the board edge and from the box wall, so a plug fits only outside the box. Updates in the box are over Wi-Fi.
 
+## Enclosure
+`enclosure/enclosure.scad`: outside 39 x 24.5 x 40 with the tape, three printed parts and polyimide tape. Nothing has been printed. The board leaves 0.55 and 0.425 per side, so no wall wraps its edge: the cap sits on the board, the tray under it, and the tape (3 turns, about 0.2 per side, datasheet needed) runs around both and holds them together. To open the box, cut it.
+
+- **Cap:** one wall inside, through the slot, divides mains from low voltage: 0.8 tongue, 1.5 above the board, up to the roof. L and N leave through the roof with an S bend through a shelf that takes the pull. A stop holds the XIAO down. A XIAO one pin off stops the cap closing, at the slot wall or the end wall.
+- **J2:** a 16.4 x 5.1 opening in the roof lets the PHR-7 housing through with its wires on (15.8 x 4.5, JST PH catalogue, page 2). **D** A printed plug then closes it and clamps the seven wires. Clamping force depends on the real wire and was not tested.
+- **USB-C:** a 12.5 x 7 opening at the end, sized for a moulded cable (assumed). It is marked MAINS OFF: nothing stops someone plugging a cable in with mains on, and that is the rule's only protection.
+- **Tray:** holds PS1, whose case is the outside on its two flush sides, so only the tape covers those faces.
+- **Walls, from the model:** 1.15 at the mains end, 1.07 along the mains side, 1.13 along J2's side (0.68 at the housing), 1.07 to 1.97 along the low-voltage side. Thin lips, printed but fragile: 0.43 beside RV1, a mains part, 0.5 beside D1, 0.48 at the socket feet. **M**
+- **Checked:** points on KiCad's 3D models of every part, the seated XIAO included, none inside the cap, tray or plug. The paths of L and N at 2.8, of J2's wires at 1.3 and of a 5 mm USB plug clear the plastic; the seven wires together in the gap under the XIAO were not modelled. Tightest gaps, intended: stop to XIAO 0.2, tongue to PS1 0.1. **M**
+- **Not verified:** PS1's case tolerance, print tolerances, real wire sizes, real cable ends, room to bend the wires above the box, and whether tape alone holds the parts.
+
 ## Weak points
 - **SMD sockets:** plugging and pulling the XIAO loads solder feet only, on 8 pins. Not tested.
 - **Isolation margin:** 0.13 at the J2 tab. It meets 6.0 and creepage around the slot is longer, but fabrication tolerance was not added to it.
