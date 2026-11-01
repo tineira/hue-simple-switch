@@ -5,7 +5,7 @@
 // nothing wraps its edge. Three printed parts, then polyimide tape:
 //   tray - under the board: holds PS1. PS1 is flush with the board on two sides, so
 //          its own case is the side of the tray there.
-//   cap  - over the board: the wall through the board's slot and the stop over the XIAO.
+//   cap  - over the board: the wall through the board's slot and the stop over the XIAO's USB-C.
 //          L and N leave through the roof with an S bend through a shelf that takes the
 //          pull. J2's housing, wires on, passes through the larger opening. USB-C is open
 //          at the end: use it only with the mains disconnected.
@@ -26,7 +26,8 @@
 // the cap's shelf is an 11 mm bridge. The lips beside RV1 and D1 are 0.4 to 0.5 thick:
 // use a 0.4 nozzle and check the slicer keeps them. Plug with its top down.
 
-part = "assembly";      // "cap", "tray", "plug", "assembly", "open", "print"
+part = "assembly";      // "cap", "tray", "plug", "assembly", "open", "section", "print"
+section_y = 0.83;       // "section": the cut, y up as in board.scad; 0.83 is the XIAO's centre
 
 /* [Outside] */
 tape   = 0.2;           // tape stack per side: 3 turns of about 0.06
@@ -56,8 +57,11 @@ xiao_top = 12.4;
 usb_top  = 15.7;
 usb_y    = -0.83;
 usb_z    = 14.05;
+xiao_t_max = 1.6;       // usb_top and usb_z hold for 1.0; Seeed's project only gives KiCad's default 1.6
 
 $fn = 48;
+
+use <board.scad>
 
 // derived: the plastic stops short of the outside by the tape
 cx = (board[0] + board[2]) / 2;
@@ -78,6 +82,7 @@ lv_x = [-5.5, 17.35];
 lv_y = [-10.1, 8.35];
 shelf_z = [10.0, 12.0];
 shelf_x = -12.4;        // the wire shifts this far from its hole in the board
+usb_top_open = usb_z + xiao_t_max - 1 + usb_plug[1] / 2;
 
 // J2's wires rise beside the XIAO and out of the roof. PHR-7 housing: 15.8 x 4.5 x 6.35
 duct = [-5.5, 11.7, 8.3, 10.9];     // x0, x1, y0, y1: the strip past the XIAO's edge
@@ -112,7 +117,7 @@ module cap_raw() {
 
                 // USB-C: centred on the XIAO's receptacle, wide enough for the cable's end
                 box(17, xr + 1, usb_y - usb_plug[0] / 2, usb_y + usb_plug[0] / 2,
-                    usb_z - usb_plug[1] / 2, usb_z + usb_plug[1] / 2);
+                    usb_z - usb_plug[1] / 2, usb_top_open);
 
                 // C2, R11 and PS1's DC pins
                 box(15.3, 18.55, -11.0, 7.3, -1, 4.2);
@@ -126,8 +131,8 @@ module cap_raw() {
             box(-6.65, -5.85, slot[2] + 0.3, slot[3] - 0.3, -board_t + 0.1, 0.1);
             // shelf: pulls on L and N end here
             box(m_x[0] - 0.1, m_x[1] + 0.1, m_y[0] - 0.1, m_y[1] + 0.1, shelf_z[0], shelf_z[1]);
-            // stop over the XIAO
-            box(-1, 3, -2.8, 1.2, xiao_top + 0.2, z_ceil + 0.1);
+            // stop over the USB-C shell: the rest of the XIAO's top carries bare 0201 parts
+            box(11.5, 15.5, usb_y - 2.5, usb_y + 2.5, usb_top + xiao_t_max - 1 + 0.2, z_ceil + 0.1);
         }
         for (p = [wire_l, wire_n]) {
             translate([p[0], p[1], z_ceil - 0.1]) cylinder(d = mains_hole, h = roof_t + 1);
@@ -182,19 +187,12 @@ module cap_finished() {
             translate([12.6, 0.83]) logo(5);
             translate([1, -3.6]) text("D0-D5 G", size = 2.2, halign = "center", valign = "center");
         }
-        translate([xr - 0.3, -usb_y, (usb_z + usb_plug[1] / 2 + z_top) / 2]) rotate([90, 0, 90]) linear_extrude(1)
+        translate([xr - 0.3, -usb_y, (usb_top_open + z_top) / 2]) rotate([90, 0, 90]) linear_extrude(1)
             text("MAINS OFF", size = 2.2, halign = "center", valign = "center");
     }
 }
 
 // ---------------------------------------------------------------- views
-module board_slab() {
-    color("#0a5c36") mirror([0, 1, 0]) difference() {
-        box(board[0], board[2], board[1], board[3], -board_t, 0);
-        box(slot[0], slot[1], slot[2], slot[3], -board_t - 1, 1);
-    }
-}
-
 module tape_band() {
     color("#c8822a", 0.45) mirror([0, 1, 0]) difference() {
         box(xl - tape, xr + tape, yl - tape, yh + tape, -9, 7);
@@ -216,11 +214,22 @@ if (part == "cap") {
     mirror([0, 1, 0]) plug_raw();
 } else if (part == "assembly") {
     show();
-    board_slab();
+    board_model();
+    mains_wires();
+    j2_wires();
     tape_band();
 } else if (part == "open") {
     show(30, -22);
-    board_slab();
+    board_model();
+} else if (part == "section") {
+    // the case cut, the board and wires whole
+    difference() {
+        show();
+        translate([-30, section_y, -30]) cube([60, 30, 70]);
+    }
+    board_model();
+    mains_wires(8);
+    j2_wires(8);
 } else if (part == "print") {
     translate([0, 16, z_top]) rotate([180, 0, 0]) cap_finished();
     translate([0, 44, -z_floor]) mirror([0, 1, 0]) tray_raw();
