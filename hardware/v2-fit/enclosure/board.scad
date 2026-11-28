@@ -89,7 +89,7 @@ module wire(points, d, c) {
 }
 
 // tray floor's outside, from enclosure.scad (board 1.6, PS1 15, floor 1.2)
-z_back = -17.8;
+z_back = -17.8;         // keep in step with enclosure.scad (check.py renders both)
 
 // L and N: soldered on top, out of the board's underside, a short step outward into the
 // groove in the tray's -x end face, then down past the floor into the wall box
@@ -99,7 +99,7 @@ module mains_wires(below = 12) {
     for (w = [[-8, "#6b3a1e"], [-3, "#2b5fa8"]]) {
         y = w[0];
         color(c_metal) translate([-16.6, y, -1.6]) cylinder(d = 1.2, h = 2.6);  // conductor, joint on top
-        wire([[-16.6, y, -2.2], [-16.6, y, -3.2], [gx, y, -5.8], [gx, y, z_back],
+        wire([[-16.6, y, -3.0], [-16.6, y, -3.2], [gx, y, -5.8], [gx, y, z_back],
               [gx, y, z_back - below]], d, w[1]);
     }
 }

@@ -2,8 +2,13 @@
 
 Renders the cap, the tray, the XIAO with its headers and the wire runs with OpenSCAD, then:
   - outline: the printed parts' extent in plan against the board's;
-  - walls: every run of plastic along x and along y thinner than min_wall (windows have none);
-  - fit: surface points of every part and wire that fall inside the plastic.
+  - walls: every run of plastic along x, y and z thinner than min_wall (windows have none);
+  - fit: surface points of every part and wire that fall inside the plastic;
+  - assembly: the same points with the cap lowered straight down onto the board and the tray
+    raised straight up under it, from 30 mm away.
+Rays that cross a mesh an odd number of times are counted and fail the check.
+The wire runs come from board.scad, which repeats some of enclosure.scad's numbers (z_back,
+wire sizes): keep them in step.
 
 Usage:  python check.py [--openscad PATH] [--keep DIR]
 Exit 1 if a wall is thin or anything sits inside the plastic.
@@ -75,18 +80,31 @@ class Solid:
             for a, b, c in zip(ii[m], jj[m], z):
                 hits.setdefault((a, b), []).append(c)
         self.iv = {}
+        self.odd = 0
         for k, zs in hits.items():
             zs = np.unique(np.round(np.sort(zs), 6))
             if len(zs) % 2 == 0:
                 self.iv[k] = zs.reshape(-1, 2)
+            else:
+                self.odd += 1
+
+    def _dense(self):
+        k = max(len(v) for v in self.iv.values())
+        self.lo = np.full((self.n[0] + 1, self.n[1] + 1, k), np.inf)
+        self.hi = np.full_like(self.lo, -np.inf)
+        for (a, b), iv in self.iv.items():
+            self.lo[a, b, :len(iv)] = iv[:, 0]
+            self.hi[a, b, :len(iv)] = iv[:, 1]
 
     def inside(self, pts, margin=0.02):
+        if not hasattr(self, 'lo'):
+            self._dense()
         ij = np.round((pts[:, [self.u, self.w]] - self.o) / self.step).astype(int)
+        ok = (ij >= 0).all(1) & (ij[:, 0] < self.lo.shape[0]) & (ij[:, 1] < self.lo.shape[1])
         out = np.zeros(len(pts), bool)
-        for n, (k, z) in enumerate(zip(map(tuple, ij), pts[:, self.axis])):
-            iv = self.iv.get(k)
-            if iv is not None:
-                out[n] = np.any((z > iv[:, 0] + margin) & (z < iv[:, 1] - margin))
+        z = pts[ok, self.axis][:, None]
+        lo, hi = self.lo[ij[ok, 0], ij[ok, 1]], self.hi[ij[ok, 0], ij[ok, 1]]
+        out[ok] = ((z > lo + margin) & (z < hi - margin)).any(1)
         return out
 
     def thin(self, limit):
@@ -137,7 +155,10 @@ def main():
         fail |= over > 1e-3
         sx, sy, sz = Solid(t, 0), Solid(t, 1), Solid(t, 2)
         plastic[name] = sz
-        for s, ax in ((sx, 'x'), (sy, 'y')):
+        for s, ax in ((sx, 'x'), (sy, 'y'), (sz, 'z')):
+            if s.odd:
+                fail = True
+                print(f'  {s.odd} rays along {ax} cross the mesh an odd number of times')
             thin = s.thin(MIN_WALL)
             if thin:
                 fail = True
@@ -152,6 +173,10 @@ def main():
     parts = [(os.path.basename(p)[:-4], p) for p in parts if os.path.basename(p) not in ('silk.stl',)]
     parts += [('xiao', f'{tmp}/xiao.stl'), ('mains_wires', f'{tmp}/mains_wires.stl'),
               ('j2_wires', f'{tmp}/j2_wires.stl')]
+    # assembly: the tray comes up from -z around PS1 and the bent L and N, then the J2 wires are
+    # laid in the slot and the cap comes down from +z; the J2 wires' fold outside the end wall
+    # and their run under the floor come after both
+    moves = {'cap': 1.0, 'tray': -1.0}
     for name, p in parts:
         pts = surface_points(load_stl(p))
         for pn, s in plastic.items():
@@ -161,6 +186,19 @@ def main():
                 bad = pts[s.inside(pts)]
                 print(f'{name}: {n} of {len(pts)} points inside the {pn}, '
                       f'from {np.round(bad.min(0), 2)} to {np.round(bad.max(0), 2)}')
+            if name == 'j2_wires':
+                if pn == 'tray':
+                    continue    # laid along the floor after the tray is on
+                q = pts[pts[:, 0] < 19.0]
+            else:
+                q = pts
+            for dz in np.arange(0.25, 30.01, 0.25):
+                hit = s.inside(q - [0, 0, moves[pn] * dz])
+                if hit.any():
+                    fail = True
+                    bad = q[hit]
+                    print(f'{name}: blocks the {pn} {dz:.2f} from home, at {np.round(bad[0], 2)}')
+                    break
         print(f'{name}: checked {len(pts)} points')
 
     if not a.keep:

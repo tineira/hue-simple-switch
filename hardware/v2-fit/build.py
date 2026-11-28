@@ -6,9 +6,8 @@ Run with KiCad 10's Python, from anywhere:
 
 Coordinates: mm from the box centre, x right, y down, seen from the top (XIAO side). The box
 interior is x +-19, y +-12. L and N are wires soldered at the -x end; the switch wires plug
-into J2, under the XIAO, bend and leave through the top face. Through-hole: PS1, the wire
-holes. A slot leaves
-PS1 as the only electrical link. Everything is routed; GND is a bottom pour.
+into J2, under the XIAO, and leave at the USB end, under the USB-C (enclosure/enclosure.scad).
+Through-hole: PS1, the wire holes. A slot leaves PS1 as the only electrical link. Everything is routed; GND is a bottom pour.
 """
 import glob
 import json

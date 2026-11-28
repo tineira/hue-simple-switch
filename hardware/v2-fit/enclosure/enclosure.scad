@@ -1,5 +1,6 @@
 // hue-simple-switch mains board v2: printable enclosure (OpenSCAD 2021+).
-// Outside about 38.3 x 24.05 x 39 mm with the tape, plus the J2 wires folded over the USB end.
+// Outside about 38.3 x 24.05 x 38.6 mm with the tape, plus the J2 wires folded over the USB end
+// and under the floor (39.95 high installed).
 // Untested: nothing has been printed.
 //
 // Installed in a Chilean wall plate between two switch modules: the XIAO faces the plate,
@@ -11,14 +12,18 @@
 //          case is the side of the tray there. L and N run down the outside of its -x end,
 //          each in an open groove, into the wall box.
 //   cap  - over the board: the wall through the board's slot and the stop over the XIAO's
-//          USB-C. J2's wires run under the XIAO toward +x and leave through an open notch in
-//          the end wall, under the USB-C opening. USB-C is open at the end: use it only with
-//          the mains disconnected.
-// Where a part sits almost against the board's edge (RV1, J2's tab, D1, the socket feet, C2
-// and R11), the cap has a side window instead of a wall thinner than min_wall.
-// The tape runs around the tray, the board's edge and the cap, over the J2 wires on the +x end
-// face and over L and N in their grooves. It holds the parts together and is the strain relief
-// of both sets of wires. To open the box, cut it on a long side, where no wires run.
+//          USB-C. J2's wires run under the XIAO toward +x and leave through a slot in the end
+//          wall that runs from the board up into the USB-C opening, so the cap goes straight
+//          down past the USB-C shell. USB-C is open at the end: use it only with the mains
+//          disconnected.
+// Where a part sits almost against the board's edge (RV1, J2's tab, the 1x6 socket's feet, D1,
+// C2 and R11), the cap has a side window instead of a wall thinner than min_wall.
+// Two wraps of tape: the main one round the cap, the board's edge and the top of the tray, a
+// narrower one round the rest of the tray. They hold the parts together, cover the windows, and
+// trap the J2 wires on the +x end face and L and N in their grooves: the tape is the strain relief
+// of both sets of wires, and the only cover over RV1 in its window and over L and N in their
+// pockets under the board. To open the box, cut the tape on J2's long side (the other one has
+// RV1's window).
 //
 // The cap cannot close on a XIAO seated one pin off: the slot wall stops one side and
 // the end wall the other.
@@ -38,10 +43,12 @@ marks = true;           // engraved text and logo (check.py turns them off to me
 
 /* [Outside] */
 tape     = 0.2;         // tape stack per side: 3 turns of about 0.06
-tape_w   = 19;          // tape width (assumed 19 mm): z -9.8 to 9.2, over the windows, the notch
-tape_z   = -9.8;        // and the top of the L/N grooves
+tape_w   = 19;          // main wrap (assumed 19 mm): z -9.6 to 9.4, over the side windows, the J2
+tape_z   = -9.6;        // wires' exit and the top of the L/N grooves
+tape2_w  = 8;           // second wrap round the tray, below the first: over the rest of the grooves
+                        // and the J2 wires on the end face
 min_wall = 0.8;         // two lines with a 0.4 nozzle
-out_z    = 39;
+out_z    = 38.6;       // with the J2 wires under the floor, 39.95 installed
 
 /* [Wires] */
 mains_wire = 2.8;       // 0.75 mm2 wire, about 2.8 outside (assumed)
@@ -90,9 +97,10 @@ lv_y = [-10.1, 8.35];
 usb_low      = usb_z - usb_plug[1] / 2;
 usb_top_open = usb_z + xiao_t_max - 1 + usb_plug[1] / 2;
 
-// J2's wires: one flat row centred under the USB-C, out of the notch
-j2_pitch = 1.45;
-notch    = [usb_y - 5.35, usb_y + 5.35, 7.0];   // y0, y1, top; open down to the board
+// J2's wires: one flat row centred under the USB-C, out of a slot in the end wall that runs from
+// the board up into the USB-C opening, so the cap goes straight down past the USB-C shell
+notch    = [usb_y - 5.35, usb_y + 5.35];        // y0, y1
+usb_w    = 8.94;                                // USB-C shell, Seeed's 3D model
 
 // L and N: grooves in the tray's -x end face, deep enough to keep the wire inside the outline
 groove_x  = xl + mains_wire;                    // groove bottom
@@ -100,15 +108,16 @@ groove_w  = mains_wire + 0.4;
 pocket_h  = 4.4;                                // under the board: room for the wire to step out
 
 assert(ps1_x0 - 0.15 - groove_x >= min_wall - 1e-6, "wall between the L/N grooves and PS1");
-assert(usb_low - notch[2] >= min_wall - 1e-6, "bridge between the J2 notch and the USB-C opening");
+assert(notch[1] - notch[0] >= usb_w + 0.6, "the USB-C shell must pass through the J2 slot");
 assert(notch[1] - notch[0] >= n_wires * j2_wire + 1, "J2 notch too narrow for the wires");
 assert(m_x[0] - xl >= min_wall - 1e-6 && m_y[0] - yl >= min_wall - 1e-6 && yh - m_y[1] >= min_wall - 1e-6,
        "mains chamber walls");
 assert(lv_y[0] - yl >= min_wall - 1e-6 && yh - lv_y[1] >= min_wall - 1e-6 && xr - lv_x[1] >= min_wall - 1e-6,
        "low-voltage chamber walls");
 assert(z_ceil >= usb_top_open + 0.3, "roof over the USB-C opening");
-assert(tape_z + tape_w >= max(9.0, notch[2]) + 0.2, "the tape must cover the side windows and the notch");
+assert(tape_z + tape_w >= 9.0 + 0.3, "the tape must cover the side windows (highest: J2, 9.0)");
 assert(tape_z <= -board_t - pocket_h - 1, "the tape must cover the top of the L/N grooves");
+assert(abs(tape_z - tape2_w - z_floor) < 1.01, "the second wrap must reach down to the floor");
 
 module box(x0, x1, y0, y1, z0, z1) {
     translate([x0, y0, z0]) cube([x1 - x0, y1 - y0, z1 - z0]);
@@ -126,19 +135,18 @@ module cap_raw() {
 
                 // side windows: parts too close to the edge for a min_wall wall; the tape covers them
                 box(-17.1, -8.6, yl - 1, -10.9, -1, 5.0);       // RV1 (mains)
-                box(0.6, 12.6, yl - 1, -9.9, -1, 0.7);          // D1
-                box(16.0, xr + 1, -7.6, -0.2, -1, 2.8);         // socket feet
-                box(15.3, xr + 1, -11.0, 7.3, -1, 4.2);         // C2, R11 and PS1's DC pins
+                box(0.6, 12.6, yl - 1, -9.9, -1, 0.7);          // the 1x6 socket's feet
+                box(15.3, xr + 1, -11.0, 7.3, -1, 4.2);         // D1, C2, R11 and PS1's DC pins
                 box(-3.0, 2.7, 8.3, yh + 1, -1, 9.0);           // J2's tab and housing
-                box(-3.0, 2.7, 8.3, 9.1, -1, xiao_z - 0.2);     // pin 7's wire leaving the housing
+                box(-3.0, 2.7, 8.3, 9.1, -1, xiao_z - 0.2);     // pin 1's wire leaving the housing
                 box(2.4, 15.0, 8.3, 10.0, -1, 1.5);            // input parts and socket pads by J2's side
 
                 // USB-C: centred on the XIAO's receptacle, wide enough for the cable's end
                 box(17, xr + 1, usb_y - usb_plug[0] / 2, usb_y + usb_plug[0] / 2,
                     usb_low, usb_top_open);
 
-                // J2's wires: open notch in the end wall, under the USB-C opening
-                box(lv_x[1] - 0.1, xr + 1, notch[0], notch[1], -1, notch[2]);
+                // J2's wires: slot in the end wall, from the board up into the USB-C opening
+                box(lv_x[1] - 0.1, xr + 1, notch[0], notch[1], -1, usb_low + 0.1);
             }
             // tongue through the slot, down to PS1's case
             box(-6.65, -5.85, slot[2] + 0.3, slot[3] - 0.3, -board_t + 0.1, 0.1);
@@ -157,7 +165,8 @@ module tray_raw() {
         for (p = [wire_l, wire_n]) {
             // groove down the -x end face, open at the floor
             box(xl - 1, groove_x, p[1] - groove_w / 2, p[1] + groove_w / 2, z_floor - 1, -board_t + 1);
-            // under the board: the wire steps out from its hole to the groove (or a solder tail)
+            // under the board: the wire steps out from its hole to the groove. Open to the outside
+            // and to PS1: here the tape is the only cover over L and N (Tomas, 2026-11-28)
             box(xl - 1, ps1_x0, p[1] - groove_w / 2, p[1] + groove_w / 2, -board_t - pocket_h, -board_t + 1);
         }
     }
@@ -201,10 +210,11 @@ module tray_finished() {
 
 // ---------------------------------------------------------------- views
 module tape_band() {
-    color("#c8822a", 0.45) mirror([0, 1, 0]) difference() {
-        box(xl - tape, xr + tape + j2_wire, yl - tape, yh + tape, tape_z, tape_z + tape_w);
-        box(xl, xr + j2_wire, yl, yh, tape_z - 1, tape_z + tape_w + 1);
-    }
+    color("#c8822a", 0.45) mirror([0, 1, 0]) for (z = [[tape_z, tape_z + tape_w], [tape_z - tape2_w, tape_z]])
+        difference() {
+            box(xl - tape, xr + tape + j2_wire, yl - tape, yh + tape, z[0], z[1]);
+            box(xl, xr + j2_wire, yl, yh, z[0] - 1, z[1] + 1);
+        }
 }
 
 module show(lift_cap = 0, lift_tray = 0) {
