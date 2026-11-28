@@ -1,7 +1,8 @@
 // hue-simple-switch mains board v2: printable enclosure (OpenSCAD 2021+).
 // Outside about 38.3 x 24.05 x 35.5 mm with the tape, plus the J2 wires folded over the USB end
 // and under the floor (36.85 high installed).
-// Untested: nothing has been printed.
+// First print assembled on 2026-11-28 (two-switch wiring): closes, fits between the modules,
+// and a firm pull on L, N and the J2 wires does not reach the joints.
 //
 // Installed in a Chilean wall plate between two switch modules: the XIAO faces the plate,
 // PS1 faces the wall box. The width between the modules is the tight dimension, so the
@@ -14,8 +15,8 @@
 //   cap  - over the board: the wall through the board's slot, and a roof just over the XIAO's
 //          USB-C that holds the XIAO down. No marks on it. J2's wires run under the XIAO
 //          toward +x and leave through a slot in the end wall that runs from the board up to
-//          the roof, so the cap goes straight down past the USB-C shell. A USB-C cable does not
-//          fit with the cap on: flash on the bench with the box open and the mains disconnected;
+//          the roof, so the cap goes straight down past the USB-C shell. A USB-C cable plugs in
+//          with the cap on (first print, 2026-11-28). Plug it in only with the mains disconnected;
 //          updates in the box are over Wi-Fi.
 // Where a part sits almost against the board's edge (RV1, J2's tab, the 1x6 socket's feet, D1,
 // C2 and R11), the cap has a side window instead of a wall thinner than min_wall.
@@ -52,7 +53,7 @@ min_wall = 0.8;         // two lines with a 0.4 nozzle
 out_z    = 35.5;       // roof just over the USB-C; 36.85 installed, with the J2 wires under the floor
 
 /* [Wires] */
-mains_wire = 2.8;       // 0.75 mm2 wire, about 2.8 outside (assumed)
+mains_wire = 2.8;       // about 2.8 outside (assumed); 1.5 wire fit and held on the first print
 j2_wire    = 1.3;       // J2 tails: JST takes 0.8 to 1.5 outside
 n_wires    = 7;
 
