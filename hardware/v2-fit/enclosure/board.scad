@@ -1,7 +1,8 @@
 // hue-simple-switch mains board v2, assembled, for OpenSCAD 2021+.
 // Open this file alone to see the board, or `use <board.scad>` and call board_model().
 // board/*.stl comes from KiCad (export_board.py). The XIAO, its headers and the wires are
-// drawn here. Colours and the wire runs are for pictures, not measurements.
+// drawn here. Colours are for pictures. The wire runs follow the installed routing
+// (TIN-1254) at assumed sizes: L and N 2.8, J2's wires 1.3.
 //
 // XIAO: sizes and positions from Seeed's 3D model (GrabCAD, 2024), which is not in this
 // repo: board 1.25 thick, shield 2.0 and USB-C 3.21 above it. build.py assumes a 1.0 board.
@@ -87,24 +88,37 @@ module wire(points, d, c) {
     }
 }
 
-// L and N: tail under the board, S bend through the cap's shelf, out of the roof
-module mains_wires(above = 20, shelf_x = -12.4) {
+// tray floor's outside, from enclosure.scad (board 1.6, PS1 15, floor 1.2)
+z_back = -17.8;
+
+// L and N: soldered on top, out of the board's underside, a short step outward into the
+// groove in the tray's -x end face, then down past the floor into the wall box
+module mains_wires(below = 12) {
     d = 2.8;
+    gx = -18.9 + d / 2;     // in the groove, flush with the outline
     for (w = [[-8, "#6b3a1e"], [-3, "#2b5fa8"]]) {
         y = w[0];
-        wire([[-16.6, y, -1.2], [-16.6, y, 7], [shelf_x, y, 9], [shelf_x, y, 13],
-              [-16.6, y, 18], [-16.6, y, 20.6 + 1.6 + above]], d, w[1]);
+        color(c_metal) translate([-16.6, y, -1.6]) cylinder(d = 1.2, h = 2.6);  // conductor, joint on top
+        wire([[-16.6, y, -2.2], [-16.6, y, -3.2], [gx, y, -5.8], [gx, y, z_back],
+              [gx, y, z_back - below]], d, w[1]);
     }
 }
 
-// J2's wires: out of the mated housing, under the XIAO to the strip past its edge, out of the plug
-module j2_wires(above = 20) {
+// J2's wires: up out of the mated housing, one flat row under the XIAO toward +x, down over
+// C2 and R11, out of the cap's notch under the USB-C, folded flat down the +x end face under
+// the tape, then along PS1's side (the tray's floor) toward the modules
+module j2_wires(along = 14) {
     d = 1.3;
+    pitch = 1.45;
     cols = ["#d8d8d8", "#d0a020", "#c83030", "#3070c0", "#30a050", "#8050b0", "#202020"];
+    xo = 19.0 + d / 2 + 0.05;
+    zb = z_back - d / 2 - 0.05;
     for (i = [0 : 6]) {
-        x = 3.2 + 1.65 * (i - 3);
-        wire([[-0.15, 3.9 - 2 * i, 8.8], [-0.15 + 0.4 * (i - 3), 3.9 - 2 * i, 9.9], [x, -7.6, 9.9],
-              [x, -10.3, 12], [x, -10.3, 20.6 + 1.6 + above]], d, cols[i]);
+        yp = 3.9 - 2 * i;                       // pin
+        yr = x_c[1] + pitch * (3 - i);          // row, centred under the USB-C
+        wire([[-0.15, yp, 8.8], [0.6, yp, 9.95], [3.5, yr, 9.95], [14.8, yr, 9.95],
+              [16.6, yr, 5.4], [19.0, yr, 5.4], [xo, yr, 4.4], [xo, yr, zb],
+              [xo - along, yr, zb]], d, cols[i]);
     }
 }
 
