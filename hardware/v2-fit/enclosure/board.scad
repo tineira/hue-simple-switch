@@ -3,13 +3,13 @@
 // board/*.stl comes from KiCad (export_board.py). The XIAO, its headers and the wires are
 // drawn here. Colours and the wire runs are for pictures, not measurements.
 //
-// XIAO: outline and heights from build.py; part positions from Seeed's XIAO ESP32-C6 v1.0
-// KiCad project. Its board thickness is not known: that project only holds KiCad's default
-// 1.6, build.py assumes 1.0. Measure one and set xiao_t.
+// XIAO: sizes and positions from Seeed's 3D model (GrabCAD, 2024), which is not in this
+// repo: board 1.25 thick, shield 2.0 and USB-C 3.21 above it. build.py assumes a 1.0 board.
+// No real XIAO has been measured.
 //
 // Frame: x right, y up seen from the top, origin at the box centre, z = 0 on the board's top.
 
-xiao_t = 1.0;
+xiao_t = 1.25;
 
 /* [Stack, from build.py] */
 socket_h = 8.9;
@@ -17,7 +17,7 @@ header_h = 2.5;
 header_post = 6.0;
 header_tail = 2.0;
 xiao_z = socket_h + header_h;
-usb_h = 3.3;
+usb_h = 3.21;
 x_c = [6.58, 0.83];     // XIAO centre, y up
 pitch = 2.54;
 
@@ -31,14 +31,14 @@ $fn = 24;
 
 module stl(name) { import(str("board/", name, ".stl"), convexity = 8); }
 
-// y up here: the part positions from Seeed's project, y down, are negated
+// x and y about the pin grid's centre, y down as in Seeed's model; negated when drawn
 module xiao(t = xiao_t) {
     module part(x, y, w, h, z, c) {
         color(c) translate([x - w / 2, -y - h / 2, t]) cube([w, h, z]);
     }
     translate([x_c[0], x_c[1], xiao_z]) {
         color(c_pcb_xiao) difference() {
-            translate([-10.52, -8.89, 0]) cube([21.04, 17.78, t]);
+            translate([-10.41, -8.89, 0]) cube([20.95, 17.78, t]);
             for (i = [0 : 6], s = [-1, 1])
                 translate([pitch * (i - 3), s * 8.89, -1]) cylinder(d = 1.5, h = t + 2);
         }
@@ -49,22 +49,21 @@ module xiao(t = xiao_t) {
                 translate([0, 0, -1]) cylinder(d = 1.0, h = t + 2);
                 translate([-2, s > 0 ? 0 : -2, -1]) cube([4, 2, t + 2]);
             }
-        part(-1.56, 2.93, 5, 5, 0.85, "#2a2a2c");           // ESP32-C6
-        part(-9.26, 3.12, 2.0, 5.2, 1.1, "#3a3530");        // ceramic antenna
-        part(-9.01, -4.3, 2.6, 2.6, 1.0, c_metal);          // antenna connector
-        part(9.46, 6.58, 2.6, 1.6, 0.53, c_metal);          // buttons
-        part(9.46, -6.58, 2.6, 1.6, 0.53, c_metal);
-        part(-1.93, -5.1, 1.6, 0.8, 0.8, "#3b3b3e");        // inductor
+        part(-1.475, 0, 10.6, 12.6, 2.0, c_metal);          // shield
+        part(-9.27, 3.21, 2.0, 5.2, 0.6, "#3a3530");        // ceramic antenna
+        part(-8.93, -4.21, 2.6, 2.6, 1.3, c_gold);          // antenna connector
+        part(9.635, 6.38, 1.66, 3.0, 0.53, c_metal);        // buttons
+        part(9.635, -6.38, 1.66, 3.0, 0.53, c_metal);
         part(6.13, -5.87, 1.0, 0.5, 0.4, "#c8d8e0");        // LEDs
         part(6.13, 5.81, 1.0, 0.5, 0.4, "#c8d8e0");
         // USB-C, mouth toward +x
-        color(c_metal) translate([4.47, 0, t + usb_h / 2]) rotate([90, 0, 90]) difference() {
+        color(c_metal) translate([4.755, 0, t + usb_h / 2]) rotate([90, 0, 90]) difference() {
             hull() for (s = [-1, 1])
-                translate([s * (4.47 - usb_h / 2), 0, 0]) cylinder(d = usb_h, h = 7.35, $fn = 48);
+                translate([s * (4.47 - usb_h / 2), 0, 0]) cylinder(d = usb_h, h = 7.29, $fn = 48);
             translate([0, 0, 0.8]) hull() for (s = [-1, 1])
                 translate([s * (4.47 - usb_h / 2), 0, 0]) cylinder(d = usb_h - 0.6, h = 7, $fn = 48);
         }
-        color("#2a2a2c") translate([6, -3.3, t + usb_h / 2 - 0.35]) cube([5.5, 6.6, 0.7]);
+        color("#2a2a2c") translate([6.3, -3.3, t + usb_h / 2 - 0.35]) cube([5.5, 6.6, 0.7]);
     }
 }
 

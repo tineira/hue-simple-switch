@@ -57,7 +57,7 @@ xiao_top = 12.4;
 usb_top  = 15.7;
 usb_y    = -0.83;
 usb_z    = 14.05;
-xiao_t_max = 1.6;       // usb_top and usb_z hold for 1.0; Seeed's project only gives KiCad's default 1.6
+xiao_t_max = 1.6;       // usb_top and usb_z hold for build.py's 1.0; Seeed's 3D model gives 1.25
 
 $fn = 48;
 
@@ -131,7 +131,7 @@ module cap_raw() {
             box(-6.65, -5.85, slot[2] + 0.3, slot[3] - 0.3, -board_t + 0.1, 0.1);
             // shelf: pulls on L and N end here
             box(m_x[0] - 0.1, m_x[1] + 0.1, m_y[0] - 0.1, m_y[1] + 0.1, shelf_z[0], shelf_z[1]);
-            // stop over the USB-C shell: the rest of the XIAO's top carries bare 0201 parts
+            // stop over the USB-C shell: the XIAO's top is otherwise a shield 2.0 tall and small parts
             box(11.5, 15.5, usb_y - 2.5, usb_y + 2.5, usb_top + xiao_t_max - 1 + 0.2, z_ceil + 0.1);
         }
         for (p = [wire_l, wire_n]) {
