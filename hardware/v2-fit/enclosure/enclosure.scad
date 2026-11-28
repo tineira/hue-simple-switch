@@ -1,6 +1,6 @@
 // hue-simple-switch mains board v2: printable enclosure (OpenSCAD 2021+).
-// Outside about 38.3 x 24.05 x 38.6 mm with the tape, plus the J2 wires folded over the USB end
-// and under the floor (39.95 high installed).
+// Outside about 38.3 x 24.05 x 35.5 mm with the tape, plus the J2 wires folded over the USB end
+// and under the floor (36.85 high installed).
 // Untested: nothing has been printed.
 //
 // Installed in a Chilean wall plate between two switch modules: the XIAO faces the plate,
@@ -11,11 +11,12 @@
 //   tray - under the board: holds PS1. PS1 is flush with the board on two sides, so its own
 //          case is the side of the tray there. L and N run down the outside of its -x end,
 //          each in an open groove, into the wall box.
-//   cap  - over the board: the wall through the board's slot and the stop over the XIAO's
-//          USB-C. J2's wires run under the XIAO toward +x and leave through a slot in the end
-//          wall that runs from the board up into the USB-C opening, so the cap goes straight
-//          down past the USB-C shell. USB-C is open at the end: use it only with the mains
-//          disconnected.
+//   cap  - over the board: the wall through the board's slot, and a roof just over the XIAO's
+//          USB-C that holds the XIAO down. No marks on it. J2's wires run under the XIAO
+//          toward +x and leave through a slot in the end wall that runs from the board up to
+//          the roof, so the cap goes straight down past the USB-C shell. A USB-C cable does not
+//          fit with the cap on: flash on the bench with the box open and the mains disconnected;
+//          updates in the box are over Wi-Fi.
 // Where a part sits almost against the board's edge (RV1, J2's tab, the 1x6 socket's feet, D1,
 // C2 and R11), the cap has a side window instead of a wall thinner than min_wall.
 // Two wraps of tape: the main one round the cap, the board's edge and the top of the tray, a
@@ -34,12 +35,12 @@
 // z = 0 is the board's top face.
 //
 // Print in a flame-retardant or at least heat-resistant plastic (PC, ASA, PETG; ideally
-// a V-0 grade), not PLA. Cap with its roof down, tray with its floor down. No supports;
-// the bridge over the USB-C opening is 12.5 mm.
+// a V-0 grade), not PLA. Cap with its roof down, tray with its floor down. No supports and
+// no bridges.
 
 part = "assembly";      // "cap", "tray", "assembly", "open", "section", "print"
 section_y = 0.83;       // "section": the cut, y up as in board.scad; 0.83 is the XIAO's centre
-marks = true;           // engraved text and logo (check.py turns them off to measure walls)
+marks = true;           // L and N engraved on the tray's floor (check.py turns them off to measure walls)
 
 /* [Outside] */
 tape     = 0.2;         // tape stack per side: 3 turns of about 0.06
@@ -48,20 +49,19 @@ tape_z   = -9.6;        // wires' exit and the top of the L/N grooves
 tape2_w  = 8;           // second wrap round the tray, below the first: over the rest of the grooves
                         // and the J2 wires on the end face
 min_wall = 0.8;         // two lines with a 0.4 nozzle
-out_z    = 38.6;       // with the J2 wires under the floor, 39.95 installed
+out_z    = 35.5;       // roof just over the USB-C; 36.85 installed, with the J2 wires under the floor
 
 /* [Wires] */
 mains_wire = 2.8;       // 0.75 mm2 wire, about 2.8 outside (assumed)
 j2_wire    = 1.3;       // J2 tails: JST takes 0.8 to 1.5 outside
 n_wires    = 7;
-usb_plug   = [12.5, 7.0];   // moulded end of a USB-C cable (assumed): it must reach the XIAO
 
 /* [Stack, from build.py] */
 board    = [-18.9, -11.85, 19.0, 11.8];
 board_t  = 1.6;
 slot     = [-6.75, -5.75, -9.0, 9.0];
 floor_t  = 1.2;
-roof_t   = 1.6;
+roof_t   = 1.2;
 ps1_h    = 15;
 ps1_x0   = -15;         // case, x: -15 to 19, y: -11.85 to 8.15
 ps1_y1   = 8.15;
@@ -94,11 +94,10 @@ m_x = [-18.1, -7.0];
 m_y = [-11.0, 10.95];
 lv_x = [-5.5, 17.35];
 lv_y = [-10.1, 8.35];
-usb_low      = usb_z - usb_plug[1] / 2;
-usb_top_open = usb_z + xiao_t_max - 1 + usb_plug[1] / 2;
+usb_shell_top = usb_top + xiao_t_max - 1;      // highest part of the XIAO, at the thickest board
 
 // J2's wires: one flat row centred under the USB-C, out of a slot in the end wall that runs from
-// the board up into the USB-C opening, so the cap goes straight down past the USB-C shell
+// the board up to the roof, so the cap goes straight down past the USB-C shell
 notch    = [usb_y - 5.35, usb_y + 5.35];        // y0, y1
 usb_w    = 8.94;                                // USB-C shell, Seeed's 3D model
 
@@ -114,7 +113,8 @@ assert(m_x[0] - xl >= min_wall - 1e-6 && m_y[0] - yl >= min_wall - 1e-6 && yh - 
        "mains chamber walls");
 assert(lv_y[0] - yl >= min_wall - 1e-6 && yh - lv_y[1] >= min_wall - 1e-6 && xr - lv_x[1] >= min_wall - 1e-6,
        "low-voltage chamber walls");
-assert(z_ceil >= usb_top_open + 0.3, "roof over the USB-C opening");
+assert(z_ceil >= usb_shell_top + 0.2 - 1e-6 && z_ceil <= usb_shell_top + 0.25,
+       "the roof sits 0.2 over the USB-C shell and holds the XIAO down");
 assert(tape_z + tape_w >= 9.0 + 0.3, "the tape must cover the side windows (highest: J2, 9.0)");
 assert(tape_z <= -board_t - pocket_h - 1, "the tape must cover the top of the L/N grooves");
 assert(abs(tape_z - tape2_w - z_floor) < 1.01, "the second wrap must reach down to the floor");
@@ -141,17 +141,11 @@ module cap_raw() {
                 box(-3.0, 2.7, 8.3, 9.1, -1, xiao_z - 0.2);     // pin 1's wire leaving the housing
                 box(2.4, 15.0, 8.3, 10.0, -1, 1.5);            // input parts and socket pads by J2's side
 
-                // USB-C: centred on the XIAO's receptacle, wide enough for the cable's end
-                box(17, xr + 1, usb_y - usb_plug[0] / 2, usb_y + usb_plug[0] / 2,
-                    usb_low, usb_top_open);
-
-                // J2's wires: slot in the end wall, from the board up into the USB-C opening
-                box(lv_x[1] - 0.1, xr + 1, notch[0], notch[1], -1, usb_low + 0.1);
+                // J2's wires: slot in the end wall, from the board up to the roof
+                box(lv_x[1] - 0.1, xr + 1, notch[0], notch[1], -1, z_ceil);
             }
             // tongue through the slot, down to PS1's case
             box(-6.65, -5.85, slot[2] + 0.3, slot[3] - 0.3, -board_t + 0.1, 0.1);
-            // stop over the USB-C shell: the XIAO's top is otherwise a shield 2.0 tall and small parts
-            box(11.5, 15.5, usb_y - 2.5, usb_y + 2.5, usb_top + xiao_t_max - 1 + 0.2, z_ceil + 0.1);
         }
     }
 }
@@ -172,29 +166,10 @@ module tray_raw() {
     }
 }
 
-// ---------------------------------------------------------------- outside marks
-// x right, y up as seen from above, after the mirror
-module logo(r) {
-    difference() { circle(r); circle(r * 0.86); }
-    difference() {
-        circle(r);
-        circle(r * 0.62);
-        polygon(concat([[0, 0]], [for (a = [-30 : 15 : 135]) 3 * r * [cos(a), sin(a)]]));
-    }
-    circle(r * 0.34);
-}
-
+// ---------------------------------------------------------------- finished parts
+// x right, y up as seen from above, after the mirror. The cap carries no marks.
 module cap_finished() {
-    difference() {
-        mirror([0, 1, 0]) cap_raw();
-        if (marks) translate([0, 0, z_top - 0.4]) linear_extrude(1) {
-            translate([12.6, 0.83]) logo(5);
-            translate([1, -3.6]) text("D0-D5 G", size = 2.2, halign = "center", valign = "center");
-            translate([-12.5, 0]) text("MAINS", size = 2.4, halign = "center", valign = "center");
-        }
-        if (marks) translate([xr - 0.3, -usb_y, (usb_top_open + z_top) / 2]) rotate([90, 0, 90]) linear_extrude(1)
-            text("MAINS OFF", size = 2.0, halign = "center", valign = "center");
-    }
+    mirror([0, 1, 0]) cap_raw();
 }
 
 module tray_finished() {
