@@ -5,84 +5,111 @@ electrical box, powered from the mains, reading the existing wall switches or
 buttons on D0 to D5. Firmware, pin map and console contract are unchanged: this
 is the same `hue-simple-switch`, with a different way to power and wire it.
 
+This page describes the current board, **v2**, in [`v2-fit/`](v2-fit/REPORT.md).
+Its full design notes, measurements and open questions are in
+[`v2-fit/REPORT.md`](v2-fit/REPORT.md). The first board, v1, is withdrawn: see
+[The first board (v1)](#the-first-board-v1-withdrawn).
+
 > [!WARNING]
 > **Mains voltage can kill.** This is an uncertified design, produced with AI
-> assistance and checked only by the design-rule tools listed below. It has not
+> assistance and checked only by KiCad's design-rule check and the scripts
+> under [Regenerate the files](#regenerate-the-files). It has not
 > been tested by a lab and carries no approval mark (CE, UL, SEC or other).
 > Have a qualified electrician install it. Switch the circuit off at the
 > breaker before opening the box, and check it is dead with a tester.
 > Build and install it at your own risk.
 >
-> - **Known isolation defect: do not build this board.** GND copper sits
->   1.5 mm from mains copper on both layers, not the intended 6 mm. The order
->   files are withdrawn and a revised board is pending.
-> - **Revised board, untested: do not build it yet.** [`v2-fit/`](v2-fit/REPORT.md)
->   holds the revised design and its order files. Prototypes were ordered on
->   2026-11-01 and none has been assembled or tested.
-> - **Status: experimental.** The first boards came back from JLCPCB in
->   October 2026. One passed the checks in [TESTING.md](TESTING.md) and ran
->   on mains with the XIAO, showing in the console. That board later failed.
->   The cause is not proven. None has been installed in a wall.
+> - **Status: experimental.** The maintainer built a v2 board and installed it
+>   in a wall, wired for two switches, and it works (2026-11-28). Its
+>   enclosure closed, fit between the two modules of a Chilean wall plate,
+>   and a firm pull on L, N and the switch wires did not reach the joints or
+>   the crimps. L and N were 1.5 wire on that one, not the 0.75 mm² these
+>   grooves are sized for; no pull test was done with 0.75 mm². That is one board and one installation: no insulation test,
+>   no lab test, and nothing yet about how it holds up over time and heat.
+> - **Never connect a USB cable while L and N are connected to mains.**
 > - The maintainer is not an electrical engineer. This is a hobby design.
 > - Rules and wire colors differ by country and with the age of the wiring.
 >   Identify every conductor by testing it, never by its color. In some
 >   countries only a licensed electrician may change fixed wiring.
 > - An uncertified device in your home's wiring may affect your home insurance.
 >
-> Read the full [Safety notice](https://hue.tineira.com/safety) before you order
-> anything.
+> Read the full [Safety notice](https://hue.tineira.com/safety) and the
+> [weak points](#weak-points) before you order anything.
 
-![Top (XIAO side)](images/board-iso-top.png)
-![Bottom (power side)](images/board-iso-bottom.png)
+![v2 board in the free space of its box, XIAO on top](v2-fit/renders/iso-1.png)
 
-The XIAO has no 3D model in these renders. It sits flat on the top side, USB-C
-at the left edge.
+The board with the XIAO seated, inside the outline of the box it was designed
+for (the frame). The power module, PS1, is the block underneath.
 
 ## What is on the board
 
+Board 37.9 × 23.65 mm. The XIAO sits on top in sockets, USB-C toward one short
+end. The power module lies flat against the underside. A 1 mm slot through the
+board separates the mains parts (left of it) from everything else (right of
+it); the power module is the only electrical link between the two sides.
+
 | Part | What it does |
 | --- | --- |
-| J1, 2-way 5.08 mm screw terminal | Mains in: L and N (up to 2.5 mm²) |
-| F1, T500 mA TR5 fuse | Protects the wiring if the module or varistor fails |
-| RV1, TDK SIOV CU3225 275 VAC SMD varistor (8.0 × 6.3 × 4.5 mm) | Clamps mains surges at the module input, after the fuse |
-| PS1, Hi-Link HLK-PM01 | Certified, sealed, isolated 100-240 V AC to 5 V DC module (3 kV AC isolation) |
-| D1, SS34 Schottky diode | Feeds the XIAO's 5V pin; stops a USB cable from powering the module backwards |
-| U1, XIAO ESP32-C6 | Soldered flat by its edge pads |
-| J2 + J3, 3.5 mm screw terminals | Wall switch inputs **D0 D1 D2 D3** and **D4 D5 GND**. Low voltage (3.3 V) only |
-| R1-R6, R11-R16, C11-C16 | Each input: 10 kΩ pull-up at the pin, 1 kΩ in series, 10 nF at the terminal |
+| L, N | Mains in: two wires soldered through holes at the mains end. The holes and the enclosure's grooves are sized for 0.75 mm² stranded wire |
+| F1, Littelfuse 0461.500ER (LCSC C206981) | 500 mA slow-blow fuse, 600 V. Protects the wiring if the module or the varistor fails |
+| RV1, KEMET VP3225K401R275 (C600605) | 275 VAC varistor: clamps mains surges at the module input, after the fuse |
+| PS1, Hi-Link HLK-PM01 | Sealed, isolated 100-240 V AC to 5 V DC module, flat against the underside. Not placed by JLCPCB: you solder it |
+| D1, SS34 (C8678) | Schottky diode that feeds the XIAO's 5V pin; stops a USB cable from powering the module backwards |
+| C1, C2, 22 µF 25 V (C45783) | 5 V supply capacitors, before and after D1 |
+| J2, JST B7B-PH-SM4-TB (C495700) | Switch inputs: a 7-pin JST PH connector for a crimped housing. Pins 1 to 6 are **D0 to D5**, pin 7 is **GND**. Low voltage (3.3 V) only |
+| C11-C16, 10 nF (C57112), and R11-R16, 1 kΩ (C21190) | One pair per input: 10 nF from the J2 pin to GND, then 1 kΩ in series to the XIAO pin |
+| U1, Hanxia 1x6 and 1x2 sockets (C46635842, C46635838) | 8.5 mm tall SMD sockets for the XIAO, at D0 to D5 and at 5V and GND |
+| Header | A 2.54 mm male header (for example XFCN PZ254V-11-07P, C492406) cut to 6 and 2 and soldered to the XIAO. Not placed by JLCPCB |
+
+The inputs have no pull-up resistors on the board: the firmware turns on the
+chip's own pull-up on each input. A closed switch pulls its pin to GND.
 
 The pin map is the firmware's (see the repo [README](../README.md) and
 [`docs/wiring-switches.svg`](../docs/wiring-switches.svg)): D0 to D5 are GPIO 0, 1,
-2, 21, 22 and 23. A closed switch pulls its pin to GND. BOOT (hold 3 s to re-pair
-with the Hue Bridge) and RESET are the XIAO's own buttons, reachable through the
-window in the lid.
+2, 21, 22 and 23. BOOT (hold 3 s to re-pair with the Hue Bridge) and RESET are
+the XIAO's own buttons; in the closed box they cannot be reached.
 
-Isolation: the design target is at least **6 mm** of clearance and creepage from
-everything connected to L or N to everything else. **The current board does not
-meet it:** the GND pour is 1.5 mm from mains copper on both layers, and DRC did
-not report this. A routed slot under the power module separates its AC pins from
-the XIAO. The HLK-PM01 is the only intended link between the two sides.
+Isolation: everything connected to L or N keeps at least **6 mm** of clearance
+and creepage to all other copper. Measured on the design files and on the copper
+Gerbers, the closest pair is 6.13 mm (J2's mounting tab to F1). Mains copper is
+only 1.0 mm from the board edge and from the slot. The method and
+every figure are in [REPORT.md](v2-fit/REPORT.md#isolation-measured-two-ways).
 
-The console's build guide has a short "can I use it?" check, a before-and-after wiring drawing and the installation order to show your electrician: [hue.tineira.com/how-to](https://hue.tineira.com/how-to?product=simple#in-wall).
+There is **no schematic**: `build.py` writes the board and its nets directly.
+The parts, values and nets are in [`v2-fit/build.py`](v2-fit/build.py) and the
+BOM in [`v2-fit/panel/`](v2-fit/panel/).
 
-Schematic: [`fab/hue-simple-switch-mains-schematic.pdf`](fab/hue-simple-switch-mains-schematic.pdf).
+The console's build guide has a short "can I use it?" check, a before-and-after
+wiring drawing and the installation order to show your electrician:
+[hue.tineira.com/how-to](https://hue.tineira.com/how-to?product=simple&topic=build&level=wall).
 
 ## Does it fit my box?
 
-Enclosure outside: **46 × 56 mm, 26 mm tall** (a Ø56 mm disc with two sides cut
-flat at 46 mm). It sits **behind the switch mechanism** in the same box, so the
-box needs about 26 mm of free depth behind the mechanism.
+Outside of the closed box, with the tape: **38.3 × 24.05 × 35.5 mm**. Installed,
+the switch wires fold over one end and run under the floor, which adds about
+1.5 mm in length and makes it **36.85 mm deep**.
 
-| Box | Interior (typical) | Behind a mechanism |
-| --- | --- | --- |
-| EU round, Ø60 mm (DIN 49073) | Ø60 × 40 mm, or 60 to 65 mm deep | Deep box (≥ 60 mm) only. A standard 40 mm box is too shallow |
-| US single gang | about 51 × 76 mm, 2.5 to 3.5 in deep | Yes, in most boxes |
-| UK 86 × 86 (BS 4662) | 75 × 75 mm, 25, 35 or 47 mm deep | 47 mm box only |
-| Chile, rectangular for Italian-style plates | about 50 × 95 mm, 40 to 50 mm deep | No room behind a mechanism, but it fits **beside** a 1-module mechanism, in the space of two blank modules (56 mm along the box) |
+It has been installed once, in a Chilean box with an Italian-style plate: a
+3-module support with a switch module in positions 1 and 3 and the board behind
+the free middle position. The XIAO faces the plate and the power module faces
+the back of the wall box. Its 24.05 mm side fits between the two modules, its
+38.3 mm side runs along their length, and the 36.85 mm goes into the box. The
+width between the modules is the tight dimension.
 
-The Chilean dimensions come from retail listings, not a standard. Measure your
-box: the width across the flats (46 mm) and the depth are what matter. In a
-metal box, Wi-Fi range drops a lot; plastic boxes are better.
+Anywhere else it has not been tried. It needs a free space of **38.3 × 24.05 mm,
+about 37 mm deep**, beside or behind the mechanism, plus room for the lever
+connectors. Measure your box. The table is for reference only, not a promise
+that it fits:
+
+| Box | Interior (typical) |
+| --- | --- |
+| EU round, Ø60 mm (DIN 49073) | Ø60 × 40 mm, or 60 to 65 mm deep |
+| US single gang | about 51 × 76 mm, 2.5 to 3.5 in deep |
+| UK 86 × 86 (BS 4662) | 75 × 75 mm, 25, 35 or 47 mm deep |
+| Chile, rectangular for Italian-style plates | about 50 × 95 mm, 40 to 50 mm deep |
+
+These dimensions come from retail listings, not standards. In a metal box,
+Wi-Fi range drops a lot; plastic boxes are better.
 
 ## Before you install: requirements
 
@@ -95,157 +122,231 @@ metal box, Wi-Fi range drops a lot; plastic boxes are better.
   existing Hue setup already requires).
 - **The switch wires must be completely disconnected from the mains.** The
   wires that run from the box to each switch or button were mains wires. After
-  the conversion they carry only 3.3 V from J2/J3. Every one of them must be
+  the conversion they carry only 3.3 V from J2. Every one of them must be
   disconnected from L, N and the lamp at both ends, and must go only to the
-  switch and to J2/J3. If any of them still touches mains anywhere, the XIAO,
+  switch and to J2. If any of them still touches mains anywhere, the XIAO,
   and anyone touching its USB port, will be at mains voltage. An electrician
   must check this.
 
 ## Order assembled boards (JLCPCB)
 
-> [!CAUTION]
-> **Do not order this board.** The Gerbers, BOM and placement files were
-> withdrawn because of the isolation defect described under [What is on the
-> board](#what-is-on-the-board). A revised board is pending. Do not generate
-> new order files from `kicad/`: they would carry the same defect. The revised
-> board in [`v2-fit/`](v2-fit/REPORT.md) is untested: its order files are there
-> for the record, not for you to order yet.
+The order files are in [`v2-fit/panel/`](v2-fit/panel/): a 3-board panel
+(70 × 88.95 mm; 5 panels make 15 boards).
 
-Boards already made from the withdrawn files carry the same defect. Do not put
-them on mains.
+- `v2-fit-panel-gerbers.zip`: the Gerbers.
+- `v2-fit-panel-bom.csv` and `v2-fit-panel-cpl.csv`: every part JLCPCB places,
+  all on the top side.
+- `v2-fit-panel-with-ps1-bom.csv` and `-cpl.csv` add PS1, only to see it in
+  JLCPCB's preview. Order with the files without PS1.
+
+Before you order:
+
+- **The rotations in the CPL were not checked in JLCPCB's preview.** Check every
+  part's rotation there before you confirm the order.
+- The socket maker limits reflow to 240 °C for 30 to 60 s, or 260 °C for 5 s.
+  JLCPCB's profile was not checked against that.
+- Not on the BOM: PS1 (HLK-PM01), the XIAO ESP32-C6, the 2.54 mm male header,
+  J2's mating parts (a JST PH 7-pin crimp housing, PHR-7, and PH crimp contacts
+  for your wire), the L and N wires, polyimide tape and the printed parts.
+
+When the panels arrive, cut the tabs: do not bend the board. File every tab
+flush with the outline (a tab left on makes the tape bulge), and check RV1's N
+pad afterwards.
 
 ## Check the board
 
-Before the XIAO goes on and before the board sees mains, check it with a
-multimeter: continuity on the mains side, isolation between mains and the
-low-voltage side, the input resistors, and a first power-up through a lamp in
-series. The steps, the expected readings and the readings from the first board
-are in [TESTING.md](TESTING.md). Passing them does not show that a board is safe:
-a multimeter did not find the 1.5 mm gap.
-
-## Solder the XIAO
-
-1. **Flash and set up the XIAO over USB before you solder it** (next section).
-   It is easier on its own, and afterwards the board should not be on USB at the
-   same time as mains.
-2. Solder it flat on the top side, USB-C over the left board edge. Solder all 14
-   edge pads (only D0-D5, 5V, GND and 3V3 are used; the others hold it in
-   place). Do not let solder bridge to the bare pads under the XIAO; the board
-   has no copper under it.
-3. Inspect the mains side with a magnifier: no solder balls, splashes or flux
-   bridges between L, N and anything else. Trim the through-hole leads on the
-   top side to 1.5 mm or less so they do not touch the lid.
+[TESTING.md](TESTING.md) was written for the first board (v1); its test points
+and parts are not v2's. No check procedure has been written for v2 yet. The
+idea is the same: before the board ever sees mains, a multimeter check for
+shorts between the mains side and the low-voltage side, and a first power-up
+through a lamp in series. Passing such checks does not show that a board is
+safe: a multimeter did not find v1's defect.
 
 ## First setup (USB, never on mains)
 
-Do this with the board **not connected to mains** (before soldering the XIAO,
-or with J1 disconnected):
+Set up the XIAO with the board **not connected to mains**: either the XIAO on
+its own before it goes into its sockets, or the finished box with L and N
+connected to nothing. On the first print a USB-C cable plugs into the XIAO with
+the box closed.
 
 1. Flash and provision it over USB-C like any other hue-simple-switch: Chrome
    on [hue.tineira.com](https://hue.tineira.com) → Devices (see the main
-   [README](../README.md)). Then pair the Hue Bridge.
+   [README](../README.md)). Pair the Hue Bridge and set up the inputs.
 2. Unplug USB.
 
 After installation, updates come over Wi-Fi (firmware 0.6.0 and newer), so USB
 is never needed in the wall.
 
 > [!CAUTION]
-> **Never connect a USB cable while the board is connected to mains.** The power
+> **Never connect a USB cable while L and N are connected to mains.** The power
 > module is isolated, but a fault, a wrongly wired switch line or a damaged
-> module would put mains on the USB cable and on your computer.
+> module would put mains on the USB cable and on your computer. Nothing on the
+> closed box warns about this: the old enclosure's MAINS OFF mark is gone.
+
+## Put it together
+
+This is bench work, done before the electrician comes. The finished box has
+the L and N tails and the switch wires coming out of it, ready to join.
+
+1. **Solder PS1** flat against the underside, its case against the board. Its
+   pins stand 3.4 mm proud of the top.
+2. **Solder the header to the XIAO**, cut to 6 pins (D0 to D5) and 2 pins (5V
+   and GND).
+3. **Solder L and N.** Short tails of 0.75 mm² stranded wire through the two
+   holes at the mains end, soldered on the XIAO side. Bend each 0.9 mm outward
+   under the board.
+4. **Slide the tray up around PS1**, with L and N in their grooves. The tray's
+   floor is marked L and N.
+5. **Crimp the switch wires and mate them with J2, with the XIAO out.** J2
+   cannot be reached once the XIAO is in: any change to these wires means
+   pulling the XIAO. Use 24 to 30 AWG wire. The connector takes 0.8 to 1.5 mm
+   outside diameter, but seven 1.5 mm wires do not fit in the 2.8 mm under the
+   XIAO; the enclosure is drawn for 1.3 mm. Pin 1 to 6 is D0 to D5, pin 7 is
+   GND (the silkscreen labels them; read them with the XIAO out). Mark each
+   wire with its pin: once the box is closed they leave it in one flat row.
+6. **Lay the wires toward the USB end**, in one flat row, never over the slot
+   toward F1 or RV1.
+7. **Seat the XIAO**, USB-C toward the end of the board without the mains
+   parts, on the silkscreen marks. Nothing keys the sockets. One pin off toward
+   USB puts 5 V on the XIAO's GND and its USB-C then stands past the board
+   edge; one pin off the other way gives it no power. Neither was tried, and the
+   cap does not close on a XIAO one pin off.
+8. **Lay the wires in the cap's slot and lower the cap straight down.** The
+   wires leave through the open slot in the end wall, under the USB-C.
+9. **Fold the switch wires flat down the end face.**
+10. **Wrap the tape:** polyimide (Kapton) tape, two wraps of 3 turns each. The
+    main one, about 19 mm wide, round the cap, the board's edge and the top of
+    the tray; the second, about 8 mm wide, round the rest of the tray down to
+    the floor's edge, without overlapping the first. The tape holds the parts
+    together, covers the side windows and is the only strain relief of both
+    sets of wires.
+11. **Run the switch wires along the tray's floor** toward the modules.
+
+To open the box later, cut the tape on J2's long side: the other long side has
+RV1's window.
+
+![The closed box: tape, L and N at one end, the switch wires folded over the other](v2-fit/enclosure/preview-closed.png)
 
 ## Wire it
 
 ```text
- mains L (permanent live) ── J1 L          Hue lamps: live joined straight through,
- mains N ─────────────────── J1 N          not through the switch any more
+ mains L (permanent live) ── lever connector ── L tail      Hue lamps: live joined straight through,
+ mains N ─────────────────── lever connector ── N tail      not through the switch any more
 
- switch 1 ── J2 D0     switch 4 ── J2 D3
- switch 2 ── J2 D1     switch 5 ── J3 D4
- switch 3 ── J2 D2     switch 6 ── J3 D5
- other terminal of every switch, joined ── J3 GND
+ switch 1 ── J2 pin 1, D0      switch 4 ── J2 pin 4, D3
+ switch 2 ── J2 pin 2, D1      switch 5 ── J2 pin 5, D4
+ switch 3 ── J2 pin 3, D2      switch 6 ── J2 pin 6, D5
+ other terminal of every switch, joined ── J2 pin 7, GND
 ```
 
+- L and N are the tails soldered to the board. Join each to the permanent live
+  and to neutral with a lever connector (for example WAGO 221).
+- The J2 wires are thin. Where a switch is wired with solid 1.5 mm² wire,
+  join that wire to its J2 wire with a lever connector. Check
+  the connector's smallest wire size; many start at 0.2 mm² (about 24 AWG),
+  so use 24 AWG for J2 if you join it this way.
 - Use only the inputs you need, and set each one up in the console (toggle
   switch or push button).
-- The common return of all switches goes to the single GND terminal: join them
-  first with a lever connector (for example WAGO 221) and bring one wire to J3.
-- The screw terminals take up to 2.5 mm² (J1) and about 1 mm² (J2/J3). For
-  1.5 mm² solid building wire on J2/J3, join a short 0.5-0.75 mm² flexible
-  pigtail with a lever connector.
-- Keep the switch wires on the low-voltage side of the enclosure (wire holes on
-  the long straight side next to D0-D3, and the curved end next to D4-GND). The
-  L/N holes are the two larger ones at the other end of the straight side.
+- The common return of all switches goes to the single GND wire, pin 7: join
+  them first with a lever connector and bring one wire to it.
 - Earth (PE): the module does not need it. Connect the box's earth wires to each
   other as before, not to this board.
 
 ## Print the enclosure
 
-- [`enclosure/enclosure-base.stl`](enclosure/enclosure-base.stl) and
-  [`enclosure/enclosure-lid.stl`](enclosure/enclosure-lid.stl), both already
-  oriented flat side down. No supports.
-- Plastic: **not PLA** (it softens and creeps in a warm wall box). Use PETG, ASA
-  or PC; ideally a flame-retardant (UL 94 V-0) grade. 0.2 mm layers, 3 walls,
-  100 % infill for the floor.
-- The board rests on posts in the base (power module down); the lid clicks over
-  it and its posts hold the board down. The terminal screws are reached through
-  the slots in the base floor. Tighten the wires before closing the lid, and
-  put a strip of Kapton or electrical tape over the floor slots before the
-  module goes into the wall.
-- Source: [`enclosure/enclosure.scad`](enclosure/enclosure.scad) (OpenSCAD,
-  parametric: wall, clearances, heights, hole sizes). The board as a 3D model is
-  in `enclosure/hue-simple-switch-mains-board.step` for checking the fit in a
-  CAD tool.
+![Exploded: cap, board with the XIAO, tray](v2-fit/enclosure/preview-open.png)
 
-Layout of the enclosure, seen from the lid (XIAO side):
+- [`v2-fit/enclosure/enclosure-cap.stl`](v2-fit/enclosure/enclosure-cap.stl)
+  (print it roof down) and
+  [`v2-fit/enclosure/enclosure-tray.stl`](v2-fit/enclosure/enclosure-tray.stl)
+  (floor down). No supports and no bridges.
+- Plastic: **not PLA** (it softens and creeps in a warm wall box). Use PC, ASA
+  or PETG; ideally a flame-retardant (UL 94 V-0) grade. The thinnest walls are
+  0.8 mm, two lines with a 0.4 mm nozzle.
+- The tray holds PS1, whose own case is the outside on its two flush sides.
+  L and N run down the tray's end face in open grooves.
+- The cap has a wall through the board's slot that divides mains from low
+  voltage, and a roof that sits just over the USB-C and holds the XIAO down.
+  Where a part sits almost against the board's edge, the cap has a window
+  instead of a wall, and the tape covers it: RV1, J2, the socket feet, and D1,
+  C2, R11 and PS1's DC pins at the USB end.
+- **In RV1's window, and over L and N where they step out under the board, the
+  tape is the only cover over mains.** Do not leave the tape off, and keep it
+  whole.
+- The printed parts follow the board's outline exactly; only the tape adds to
+  it.
+- Source: [`v2-fit/enclosure/enclosure.scad`](v2-fit/enclosure/enclosure.scad)
+  (OpenSCAD). `part = "assembly"`, `"open"` or `"section"` shows the board
+  inside it.
 
-```text
-            ┌─── round end ───┐
-           /  MAINS: F1, RV1   \
-          │  (module AC pins)   │  J1: L, N  ◄── two Ø3.6 wire holes
-  USB-C ◄─┤  XIAO     ··········├─ J2: D0-D3 ◄── four Ø3.0 wire holes
- + window │  (over the module)  │
-           \   J3: D4 D5 GND   /
-            └──── ▼ three Ø3.0 wire holes
-```
+## Weak points
+
+The full list, with the numbers, is in
+[REPORT.md](v2-fit/REPORT.md#weak-points). In short:
+
+- **No EMI filter.** Hi-Link says the module needs a 0.1 µF safety capacitor and
+  a common mode choke to pass certification. This board has neither.
+- **F1's breaking capacity is 50 A** at 250 VAC. A hard short on a wall circuit
+  can exceed that. A strong surge can also open F1, which is soldered, and
+  leave the switch dead.
+- **The tape is the only cover over mains** in RV1's window and over L and N
+  under the board, and the only strain relief of every wire. How it holds up
+  over time and heat is not known.
+- **Isolation margin:** 0.13 mm over 6 mm at J2's tab, with no fabrication
+  tolerance added.
+- **SMD sockets:** plugging and pulling the XIAO loads solder feet only.
+- **PS1 flat on the board:** nothing under it can be cleaned or inspected, and
+  the temperature in the closed box against its 60 °C limit was not measured.
+- The switch wires lie over PS1's DC pins and close to D1, under the tape;
+  whether they chafe there was not checked.
 
 ## Regenerate the files
 
-Everything in `kicad/`, `fab/`, `images/` and the STLs is generated from
-[`scripts/design.py`](scripts/design.py) (parts, nets),
-[`scripts/layout.py`](scripts/layout.py) (placement, copper) and
-[`scripts/footprints.py`](scripts/footprints.py) (footprints and height models
-for the power module, varistor and terminal blocks, drawn from each
-manufacturer's datasheet; the numbers are quoted in the file). Edit those, not
-the KiCad files, then run with KiCad 10's own Python:
+The board, panel and order files are generated. With KiCad 10's own Python:
 
 ```bash
-"$LOCALAPPDATA/Programs/KiCad/10.0/bin/python.exe" hardware/scripts/build_all.py
+"$LOCALAPPDATA/Programs/KiCad/10.0/bin/python.exe" hardware/v2-fit/build.py
+"$LOCALAPPDATA/Programs/KiCad/10.0/bin/python.exe" hardware/v2-fit/panel.py
 ```
 
-It writes the schematic and runs ERC, builds the PCB, refills the copper pours
-and runs DRC with schematic parity (it stops on any error), then exports the
-Gerber zip, BOM, CPL, PDFs, STEP, renders, builds the 3-board panel
-([`scripts/build_panel.py`](scripts/build_panel.py)) and checks it with DRC
-too, exports its JLCPCB files into `fab/jlcpcb/`, and, when OpenSCAD is
-installed, the STLs. Reports: `fab/erc.rpt`, `fab/drc.rpt` (the remaining warnings are
-silkscreen clipped at the board edge, which the fab trims anyway). The 6 mm
-rules are in `kicad/hue-simple-switch-mains.kicad_dru`. The rules that the
-withdrawn files were built with did not apply to copper pours, so a clean DRC
-from them says nothing about the GND gap. The Gerbers, BOMs and CPLs are
-gitignored until the revised board is released.
+`build.py` writes the footprints, the board and its copper, runs DRC, exports
+the STEP model, renders `v2-fit/renders/` and runs `measure.py`. `panel.py` builds the 3-board
+panel and its JLCPCB files in `v2-fit/panel/`. Both stop on any clearance,
+creepage, edge, hole, keepout, short or unconnected error, and both run
+`proof.py`, which breaks each mains rule on a scratch copy and stops the build
+if DRC does not report it. The 6 mm rules are in `v2-fit/v2-fit.kicad_dru`.
 
-You can also open `kicad/hue-simple-switch-mains.kicad_pro` in KiCad 10 to look
-around; changes made there are lost at the next regeneration.
+The enclosure: `enclosure.scad` in OpenSCAD
+(`openscad -o enclosure-cap.stl -D 'part="cap"' enclosure.scad`, and `"tray"`).
+`enclosure/check.py` checks the fit of both parts against the board model and
+the wire runs; `enclosure/export_board.py` rebuilds the board's STLs for
+`board.scad` from KiCad.
+
+You can open `v2-fit/v2-fit.kicad_pro` in KiCad 10 to look around; changes made
+there are lost at the next regeneration.
+
+## The first board (v1, withdrawn)
+
+The first board (screw terminals, a round base and a click-on lid, 46 × 56 ×
+26 mm) has a **known isolation defect: do not build it.** Its GND copper sits
+1.5 mm from mains copper on both layers, not the intended 6 mm, and DRC did not
+report it. One v1 board passed the checks in [TESTING.md](TESTING.md), ran on
+mains, and later failed; the cause is not proven. Its order files were
+withdrawn. Boards already made from them must not go on mains.
+
+Its sources stay for the record: `scripts/` (`build_all.py` stops on the
+defect), `kicad/`, `fab/`, `images/` and `enclosure/`. Do not generate order
+files from them.
 
 ## Credits and licenses
 
-- XIAO ESP32-C6 footprint: from Seeed Studio's
+- XIAO ESP32-C6 footprint (v1): from Seeed Studio's
   [OPL_Kicad_Library](https://github.com/Seeed-Studio/OPL_Kicad_Library)
   (CC BY-SA 4.0), reduced to the 14 edge pads in `kicad/lib/XIAO.pretty`.
 - Other symbols, footprints and 3D models: the KiCad libraries (CC BY-SA 4.0
   with the KiCad libraries exception).
-- The board design and enclosure (`kicad/`, `fab/`, `enclosure/`, `images/`)
-  are [CERN-OHL-P-2.0](LICENSE), a permissive open hardware license with a
-  disclaimer written for physical hardware. The generator scripts in `scripts/`
-  are software and stay MIT, like the rest of this repository.
+- The board designs and enclosures (`v2-fit/`, `kicad/`, `fab/`, `enclosure/`,
+  `images/`) are [CERN-OHL-P-2.0](LICENSE), a permissive open hardware license
+  with a disclaimer written for physical hardware. The generator scripts
+  (`v2-fit/*.py`, `v2-fit/enclosure/*.py`, `scripts/`) are software and stay
+  MIT, like the rest of this repository.

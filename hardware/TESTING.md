@@ -1,11 +1,14 @@
 # Check a board before it goes on mains
 
 > [!WARNING]
+> **This procedure is for the first board (v1), which is withdrawn.** Its test
+> points and parts are not those of the current board, v2, which has no written
+> check procedure yet. See the [hardware README](README.md#check-the-board).
+>
 > **Passing these checks does not show that a board is safe.** A multimeter did
-> not find the known defect: GND copper 1.5 mm from mains copper instead of the
-> intended 6 mm. Boards of the current design must not go on mains, so sections
-> 4 and 5 do not apply to them. See the [hardware README](README.md). This
-> procedure will be revised for the revised board.
+> not find v1's known defect: GND copper 1.5 mm from mains copper instead of the
+> intended 6 mm. v1 boards must not go on mains, so sections 4 and 5 do not
+> apply to them.
 
 Checks for an assembled carrier board, done with a multimeter, before it is
 connected to mains. They find assembly faults (a short, a missing part, a

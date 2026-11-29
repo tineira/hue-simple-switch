@@ -89,7 +89,7 @@ Changelog: when `FIRMWARE_VERSION` changes, add a `### X.Y.Z — YYYY-MM-DD` hea
 
 Mains carrier board (XIAO + Hi-Link HLK-PM01 in a wall box) and its printable enclosure. See `hardware/README.md`.
 
-`hardware/v2-fit/` is the revised board, with its own generators (`build.py`, then `panel.py`, with KiCad 10's Python) and no schematic. Prototypes were ordered on 2026-11-01; it is untested, so the console's guide keeps its "do not build" warning until they pass. The rules below describe v1: `design.py`, `layout.py` and `build_all.py` still build the withdrawn board, which stops on its known copper defect.
+`hardware/v2-fit/` is the current board, v2, with its own generators (`build.py`, then `panel.py`, with KiCad 10's Python) and no schematic. Its facts are in `hardware/v2-fit/REPORT.md`; `hardware/README.md` is the builder's page for it. Status: experimental, one board built and installed by the maintainer (2026-11-28). The enclosure is `hardware/v2-fit/enclosure/` (`enclosure.scad`, `board.scad`, `check.py`). The first rules below describe v1: `design.py`, `layout.py` and `build_all.py` still build the withdrawn board, which stops on its known copper defect.
 
 - Everything in `hardware/kicad`, `hardware/fab`, `hardware/images` and the STLs is generated. Edit `hardware/scripts/design.py` (parts, nets, LCSC numbers) and `hardware/scripts/layout.py` (placement, copper), or `hardware/enclosure/enclosure.scad`, then run `build_all.py` with KiCad 10's Python (`%LOCALAPPDATA%/Programs/KiCad/10.0/bin/python.exe hardware/scripts/build_all.py`). It stops on any ERC or DRC error (DRC runs with schematic parity).
 - Footprints come from the manufacturer's datasheet, never from a distributor's package label (LCSC listed the 8 x 6.3 mm TDK CU3225 varistor as "3.2x2.5mm"). Parts without a matching KiCad footprint are drawn in `hardware/scripts/footprints.py`, with the datasheet numbers quoted there.
@@ -97,7 +97,7 @@ Mains carrier board (XIAO + Hi-Link HLK-PM01 in a wall box) and its printable en
 - Keep the board's pin map equal to the firmware's (D0–D5 = GPIO 0, 1, 2, 21, 22, 23). A pin change is a firmware change first.
 - Mains nets (`AC_*`, net class `Mains`) keep >= 6 mm clearance and creepage to everything else (`kicad/*.kicad_dru`). Do not relax it.
 - It is an uncertified, AI-assisted mains design; keep the safety notes in `hardware/README.md` when editing it.
-- The console's build guide (`/how-to`, text in `hue-switch-console/lib/how-to-build.ts`) quotes the input parts (10 kΩ pull-up, 1 kΩ series, 10 nF), the enclosure size, the terminal names and the install order, and `hue-switch-console/app/how-to/illo/parts.ts` models the board (part placement from `layout.py`) and the enclosure for its pictures. A change to any of them updates those files in the same change, through the console repo.
+- The console's build guide (`/how-to`, text in `hue-switch-console/lib/how-to-build.ts`) quotes v2's input parts (1 kΩ series and 10 nF, no pull-up), the enclosure size, J2's pin map, the wire sizes and the install order, and links into `hardware/README.md` by its headings. `hue-switch-console/app/how-to/illo/parts.ts` models the v2 board (part placement from `v2-fit/build.py`), the tray, cap and tape (`v2-fit/enclosure/enclosure.scad`) and both wire runs for its pictures. A change to any of them, or to a README heading, updates those files in the same change, through the console repo.
 
 ## Code conventions
 
