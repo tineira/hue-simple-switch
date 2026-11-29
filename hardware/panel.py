@@ -1,4 +1,4 @@
-"""3-up panel of the routed board: panel/v2-fit-panel.kicad_pcb, Gerbers, BOM and CPL.
+"""3-up panel of the routed board: panel/hue-simple-switch-mains-panel.kicad_pcb, Gerbers, BOM and CPL.
 
 Run with KiCad's Python after build.py. Frame, routed
 channels, tabs with mouse bites, fiducials and tooling holes. 5 panels = 15 boards. The boards
@@ -24,7 +24,7 @@ import proof  # noqa: E402
 import silk  # noqa: E402
 
 OUT = os.path.join(HERE, "panel")
-NAME = "v2-fit-panel"
+NAME = "hue-simple-switch-mains-panel"
 PCB = os.path.join(OUT, NAME + ".kicad_pcb")
 CLI = os.path.join(os.path.dirname(sys.executable), "kicad-cli.exe")
 
@@ -125,8 +125,8 @@ def build():
     shutil.rmtree(OUT, ignore_errors=True)
     os.makedirs(OUT)
     for ext in ("kicad_pro", "kicad_dru"):
-        shutil.copy(os.path.join(HERE, "v2-fit." + ext), os.path.join(OUT, NAME + "." + ext))
-    b = pcbnew.LoadBoard(os.path.join(HERE, "v2-fit.kicad_pcb"))
+        shutil.copy(os.path.join(HERE, single.NAME + "." + ext), os.path.join(OUT, NAME + "." + ext))
+    b = pcbnew.LoadBoard(os.path.join(HERE, single.NAME + ".kicad_pcb"))
     all_fps = list(b.GetFootprints())
     all_drw = list(b.GetDrawings())
     src_trk = list(b.GetTracks())

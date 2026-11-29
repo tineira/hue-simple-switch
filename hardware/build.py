@@ -27,12 +27,12 @@ import footprints as fpw  # noqa: E402
 import pcb  # noqa: E402
 import silk  # noqa: E402
 
-NAME = "v2-fit"
+NAME = "hue-simple-switch-mains"
 PCB = os.path.join(HERE, NAME + ".kicad_pcb")
 PRO = os.path.join(HERE, NAME + ".kicad_pro")
 DRU = os.path.join(HERE, NAME + ".kicad_dru")
 LIB = os.path.join(HERE, "lib")
-PRETTY = os.path.join(LIB, "v2fit.pretty")
+PRETTY = os.path.join(LIB, "hue-simple-switch-mains.pretty")
 MODELS = os.path.join(LIB, "3d")
 RENDERS = os.path.join(HERE, "renders")
 REPORTS = os.path.join(HERE, "reports")
@@ -145,7 +145,7 @@ def build_library():
         r = (min(xs) - end, y - 1.25, max(xs) + end, y + 1.25)
         items += [fpw.rect(*r, "F.Fab", 0.1), fpw.rect(*r, "F.SilkS", 0.12),
                   fpw.rect(r[0] - .1, r[1] - .1, r[2] + .1, r[3] + .1, "F.CrtYd", 0.05)]
-    out = ['(footprint "XIAO_socket_6+2"', '  (version 20241229)', '  (generator "v2fit")', '  (layer "F.Cu")',
+    out = ['(footprint "XIAO_socket_6+2"', '  (version 20241229)', '  (generator "hue-simple-switch-mains")', '  (layer "F.Cu")',
            fpw.text("Reference", "REF**", 0, yb - 2.2, "F.SilkS"), fpw.text("Value", "XIAO socket", 0, 0, "F.Fab", hide=True),
            '  (property "Description" "Two strips: 6 at D0-D5, 2 at 5V GND" (at 0 0 0) (layer "F.Fab") (hide yes)\n'
            '    (effects (font (size 1 1) (thickness 0.15))))', '  (attr smd)'] + items
@@ -200,7 +200,7 @@ def build_library():
 
 
 def write_padless(name, descr, uri):
-    out = ['(footprint "%s"' % name, '  (version 20241229)', '  (generator "v2fit")', '  (layer "F.Cu")',
+    out = ['(footprint "%s"' % name, '  (version 20241229)', '  (generator "hue-simple-switch-mains")', '  (layer "F.Cu")',
            fpw.text("Reference", "REF**", 0, 0, "F.Fab", hide=True),
            fpw.text("Value", name, 0, 0, "F.Fab", hide=True),
            '  (property "Description" "%s" (at 0 0 0) (layer "F.Fab") (hide yes)\n'
@@ -215,7 +215,7 @@ def place(board, nets, ref, name, at, rot=0, side="top", pins=None, value=""):
     fp = pcbnew.FootprintLoad(PRETTY, name)
     if fp is None:
         raise SystemExit("footprint not found: " + name)
-    fp.SetFPID(pcbnew.LIB_ID("v2fit", name))
+    fp.SetFPID(pcbnew.LIB_ID("hue-simple-switch-mains", name))
     fp.SetReference(ref)
     fp.SetValue(value or name)
     board.Add(fp)
@@ -455,8 +455,8 @@ def write_project(d):
     with open(DRU, "w", encoding="utf8", newline="\n") as f:
         f.write(DRU_TEXT)
     with open(os.path.join(HERE, "fp-lib-table"), "w", encoding="utf8", newline="\n") as f:
-        f.write('(fp_lib_table\n  (version 7)\n  (lib (name "v2fit")(type "KiCad")'
-                '(uri "${KIPRJMOD}/lib/v2fit.pretty")(options "")(descr ""))\n)\n')
+        f.write('(fp_lib_table\n  (version 7)\n  (lib (name "hue-simple-switch-mains")(type "KiCad")'
+                '(uri "${KIPRJMOD}/lib/hue-simple-switch-mains.pretty")(options "")(descr ""))\n)\n')
 
 
 def run(*args):

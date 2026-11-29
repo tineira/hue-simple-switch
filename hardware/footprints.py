@@ -8,7 +8,7 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.join(HERE, "lib")
-PRETTY = os.path.join(LIB, "v2fit.pretty")
+PRETTY = os.path.join(LIB, "hue-simple-switch-mains.pretty")
 MODELS = os.path.join(LIB, "3d")
 MODEL_URI = "${KIPRJMOD}/lib/3d/"
 

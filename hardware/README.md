@@ -133,10 +133,10 @@ Wi-Fi range drops a lot; plastic boxes are better.
 The order files are in [`panel/`](panel/): a 3-board panel
 (70 × 88.95 mm; 5 panels make 15 boards).
 
-- `v2-fit-panel-gerbers.zip`: the Gerbers.
-- `v2-fit-panel-bom.csv` and `v2-fit-panel-cpl.csv`: every part JLCPCB places,
+- `hue-simple-switch-mains-panel-gerbers.zip`: the Gerbers.
+- `hue-simple-switch-mains-panel-bom.csv` and `hue-simple-switch-mains-panel-cpl.csv`: every part JLCPCB places,
   all on the top side.
-- `v2-fit-panel-with-ps1-bom.csv` and `-cpl.csv` add PS1, only to see it in
+- `hue-simple-switch-mains-panel-with-ps1-bom.csv` and `-cpl.csv` add PS1, only to see it in
   JLCPCB's preview. Order with the files without PS1.
 
 Before you order:
@@ -318,11 +318,10 @@ the STEP model, renders `renders/` and runs `measure.py`. `panel.py` builds the 
 panel and its JLCPCB files in `panel/`. Both stop on any clearance,
 creepage, edge, hole, keepout, short or unconnected error, and both run
 `proof.py`, which breaks each mains rule on a scratch copy and stops the build
-if DRC does not report it. The 6 mm rules are in `v2-fit.kicad_dru`, written
-from `pcb.py` and `build.py`. The KiCad project file `v2-fit.kicad_pro` is
-build.py's template for the project settings and net classes, so it stays in
-git. The project keeps its `v2-fit` file names: the order files were ordered
-under them.
+if DRC does not report it. The 6 mm rules are in `hue-simple-switch-mains.kicad_dru`,
+written from `pcb.py` and `build.py`. The KiCad project file
+`hue-simple-switch-mains.kicad_pro` is build.py's template for the project settings and
+net classes, so it stays in git.
 
 The enclosure: `enclosure.scad` in OpenSCAD
 (`openscad -o enclosure-cap.stl -D 'part="cap"' enclosure.scad`, and `"tray"`).
@@ -330,7 +329,7 @@ The enclosure: `enclosure.scad` in OpenSCAD
 the wire runs; `enclosure/export_board.py` rebuilds the board's STLs for
 `board.scad` from KiCad.
 
-You can open `v2-fit.kicad_pro` in KiCad 10 to look around; changes made
+You can open `hue-simple-switch-mains.kicad_pro` in KiCad 10 to look around; changes made
 there are lost at the next regeneration.
 
 ## Credits and licenses

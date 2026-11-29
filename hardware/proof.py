@@ -57,7 +57,7 @@ def break_rules(board, ox, oy, suffix, bites):
 
 def prove(pcb, boards, sheet, bites, out):
     """boards: (x, y, net suffix) about the sheet centre. sheet: that centre."""
-    tmp = tempfile.mkdtemp(prefix="v2fit-proof-")
+    tmp = tempfile.mkdtemp(prefix="mains-proof-")
     try:
         stem = pcb[:-len(".kicad_pcb")]
         for ext in (".kicad_pro", ".kicad_dru"):
