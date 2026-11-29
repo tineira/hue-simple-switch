@@ -1,6 +1,6 @@
 // hue-simple-switch mains board v2: printable enclosure (OpenSCAD 2021+).
-// Outside about 38.3 x 24.05 x 35.5 mm with the tape, plus the J2 wires folded over the USB end
-// and under the floor (36.85 high installed).
+// Outside about 38.3 x 24.05 x 35.5 mm with the tape, plus the J2 wires folded over the USB end;
+// they carry on down past the floor into the wall box, like L and N.
 // First print assembled on 2026-11-28 (two-switch wiring): closes, fits between the modules,
 // and a firm pull on L, N and the J2 wires does not reach the joints.
 //
@@ -50,7 +50,7 @@ tape_z   = -9.6;        // wires' exit and the top of the L/N grooves
 tape2_w  = 8;           // second wrap round the tray, below the first: over the rest of the grooves
                         // and the J2 wires on the end face
 min_wall = 0.8;         // two lines with a 0.4 nozzle
-out_z    = 35.5;       // roof just over the USB-C; 36.85 installed, with the J2 wires under the floor
+out_z    = 35.5;       // roof just over the USB-C
 
 /* [Wires] */
 mains_wire = 2.8;       // about 2.8 outside (assumed); 1.5 wire fit and held on the first print
