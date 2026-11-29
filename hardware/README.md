@@ -86,18 +86,20 @@ wiring drawing and the installation order to show your electrician:
 ## Does it fit my box?
 
 Outside of the closed box, with the tape: **38.3 × 24.05 × 35.5 mm**. Installed,
-the switch wires fold over one end and run under the floor, which adds about
-1.5 mm in length and makes it **36.85 mm deep**.
+the switch wires fold over one end, which adds about 1.5 mm in length. Past the
+floor they carry on straight down into the wall box, like L and N.
 
 It has been installed once, in a Chilean box with an Italian-style plate: a
 3-module support with a switch module in positions 1 and 3 and the board behind
 the free middle position. The XIAO faces the plate and the power module faces
 the back of the wall box. Its 24.05 mm side fits between the two modules, its
-38.3 mm side runs along their length, and the 36.85 mm goes into the box. The
+38.3 mm side runs along their length, and the 35.5 mm goes into the box, with
+its wires carrying on behind it. The
 width between the modules is the tight dimension.
 
 Anywhere else it has not been tried. It needs a free space of **38.3 × 24.05 mm,
-about 37 mm deep**, beside or behind the mechanism, plus room for the lever
+35.5 mm deep**, beside or behind the mechanism, plus room behind it for its
+wires and for the lever
 connectors. Measure your box. The table is for reference only, not a promise
 that it fits:
 
@@ -219,8 +221,8 @@ the L and N tails and the switch wires coming out of it, ready to join.
     the tray; the second, about 8 mm wide, round the rest of the tray down to
     the floor's edge, without overlapping the first. The tape holds the parts
     together, covers the side windows and is the only strain relief of both
-    sets of wires.
-11. **Run the switch wires along the tray's floor** toward the modules.
+    sets of wires. Past the floor, the switch wires carry on straight down,
+    like L and N.
 
 To open the box later, cut the tape on J2's long side: the other long side has
 RV1's window.
@@ -236,7 +238,7 @@ RV1's window.
  switch 1 ── J2 pin 1, D0      switch 4 ── J2 pin 4, D3
  switch 2 ── J2 pin 2, D1      switch 5 ── J2 pin 5, D4
  switch 3 ── J2 pin 3, D2      switch 6 ── J2 pin 6, D5
- other terminal of every switch, joined ── J2 pin 7, GND
+ J2 pin 7, GND ── other terminal of switch 1 ── jumper ── other terminal of switch 2 ── …
 ```
 
 - L and N are the tails soldered to the board. Join each to the permanent live
@@ -247,8 +249,10 @@ RV1's window.
   so use 24 AWG for J2 if you join it this way.
 - Use only the inputs you need, and set each one up in the console (toggle
   switch or push button).
-- The common return of all switches goes to the single GND wire, pin 7: join
-  them first with a lever connector and bring one wire to it.
+- The common return of all switches is the single GND wire, pin 7: it goes to
+  the other terminal of the first switch, and a short jumper joins that
+  terminal to the other terminal of the next switch, and so on, the way the
+  live is often looped from switch to switch.
 - Earth (PE): the module does not need it. Connect the box's earth wires to each
   other as before, not to this board.
 

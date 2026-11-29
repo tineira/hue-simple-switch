@@ -174,8 +174,8 @@ def main():
     parts += [('xiao', f'{tmp}/xiao.stl'), ('mains_wires', f'{tmp}/mains_wires.stl'),
               ('j2_wires', f'{tmp}/j2_wires.stl')]
     # assembly: the tray comes up from -z around PS1 and the bent L and N, then the J2 wires are
-    # laid in the slot and the cap comes down from +z; the J2 wires' fold outside the end wall
-    # and their run under the floor come after both
+    # laid in the slot and the cap comes down from +z; the J2 wires' fold down the outside of the
+    # end wall, and on past the floor, comes after both
     moves = {'cap': 1.0, 'tray': -1.0}
     for name, p in parts:
         pts = surface_points(load_stl(p))
@@ -187,8 +187,6 @@ def main():
                 print(f'{name}: {n} of {len(pts)} points inside the {pn}, '
                       f'from {np.round(bad.min(0), 2)} to {np.round(bad.max(0), 2)}')
             if name == 'j2_wires':
-                if pn == 'tray':
-                    continue    # laid along the floor after the tray is on
                 q = pts[pts[:, 0] < 19.0]
             else:
                 q = pts

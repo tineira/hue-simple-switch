@@ -106,19 +106,18 @@ module mains_wires(below = 12) {
 
 // J2's wires: up out of the mated housing, one flat row under the XIAO toward +x, down over
 // C2 and R11, out of the cap's notch under the USB-C, folded flat down the +x end face under
-// the tape, then along PS1's side (the tray's floor) toward the modules
-module j2_wires(along = 14) {
+// the tape, then straight on down past the floor into the wall box, like L and N
+module j2_wires(below = 12) {
     d = 1.3;
     pitch = 1.45;
     cols = ["#d8d8d8", "#d0a020", "#c83030", "#3070c0", "#30a050", "#8050b0", "#202020"];
     xo = 19.0 + d / 2 + 0.05;
-    zb = z_back - d / 2 - 0.05;
     for (i = [0 : 6]) {
         yp = 3.9 - 2 * i;                       // pin
         yr = x_c[1] + pitch * (3 - i);          // row, centred under the USB-C
         wire([[-0.15, yp, 8.8], [0.6, yp, 9.95], [3.5, yr, 9.95], [14.8, yr, 9.95],
-              [16.6, yr, 5.4], [19.0, yr, 5.4], [xo, yr, 4.4], [xo, yr, zb],
-              [xo - along, yr, zb]], d, cols[i]);
+              [16.6, yr, 5.4], [19.0, yr, 5.4], [xo, yr, 4.4], [xo, yr, z_back],
+              [xo, yr, z_back - below]], d, cols[i]);
     }
 }
 
