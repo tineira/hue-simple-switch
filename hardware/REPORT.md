@@ -1,6 +1,6 @@
 # Mains board v2: routed, soldered wires, all SMD but PS1
 
-**Status: experimental.** Prototypes were ordered on 2026-11-01 from the files in `panel/`, unchanged since commit 32dfc4e (Gerber zip sha256 begins b4a389465dc5f92d). The maintainer assembled one, installed it in a wall wired for two switches, and it works (2026-11-28). That is one board and one installation: no insulation test and no lab test.
+**Status: experimental.** Prototypes were ordered on 2026-11-01 from the files in `panel/`, then named `v2-fit-panel-*` and unchanged since commit 32dfc4e (Gerber zip sha256 begins b4a389465dc5f92d). On 2026-11-29 the project was renamed `hue-simple-switch-mains` and regenerated (TIN-1258): the board and panel items are the same, and the order files differ in their names, project name, creation dates and the order KiCad writes the Gerbers. The sha256 above is the old zip's; the BOM and CPL are byte-identical. The maintainer assembled one, installed it in a wall wired for two switches, and it works (2026-11-28). That is one board and one installation: no insulation test and no lab test.
 
 **Routed and connected. Mains isolation passes on the design files and on the copper Gerbers.** A 3-up panel is in `panel/`. Beyond that one board in use, nothing below has been tested. Uncertified, AI-assisted mains design. Nothing here is proof of safety. Tags: **M** measured from the files, **D** datasheet or distributor, **A** assumed.
 
@@ -40,7 +40,7 @@ Board 37.9 x 23.65 lying flat. PS1 sits flat against its underside, with no spac
 The closest pair is J2's mounting tab, copper with no net: 6.13 to F1, 6.15 to RV1. `measure.py` skipped such copper until 2026-11-01, so its 7.135 was wrong; it now agrees. The Gerber script reads each object's net attribute and draws rounded pads with square corners, so it reads low, never high. It found the bottom pour 5.94 from F1's pad across layers, which DRC does not check; the pour margin went from 6.05 to 6.5, and the figure above is after that change.
 
 ## Panel
-`panel.py` builds 70 x 88.95 mm, 3 boards, 5 panels = 15 boards. Each board has 4 tabs of 5 mm with mouse bites on its short sides, plus 3 fiducials and 4 tooling holes on the frame. Measured per board on the panel's Gerbers: same layer 6.14 top and 9.75 bottom, across layers 6.39 and 10.01, edge and slot 1.00 (0.99 at raster resolution). Unconnected 0. DRC reports no clearance, creepage, short or edge error. KiCad 10 was handing the board's own `MAINS_AREA` rule area and the mouse bites to the creepage rule, which gave 12 false reports; the rule now skips items with no net, and copper with no net stays under the clearance rule. The BOM has every part JLCPCB would place; PS1 and the two wires are left out. `v2-fit-panel-with-ps1-bom.csv` and `-cpl.csv` add PS1 (C209903, bottom, rotation 180) only to see it in JLCPCB's preview. Its pads match LCSC's footprint: 5.0, 29.4, 5.2 and 10.2, with the pad centre on the case centre. Rotations in the CPL were not checked in JLCPCB's preview.
+`panel.py` builds 70 x 88.95 mm, 3 boards, 5 panels = 15 boards. Each board has 4 tabs of 5 mm with mouse bites on its short sides, plus 3 fiducials and 4 tooling holes on the frame. Measured per board on the panel's Gerbers: same layer 6.14 top and 9.75 bottom, across layers 6.39 and 10.01, edge and slot 1.00 (0.99 at raster resolution). Unconnected 0. DRC reports no clearance, creepage, short or edge error. KiCad 10 was handing the board's own `MAINS_AREA` rule area and the mouse bites to the creepage rule, which gave 12 false reports; the rule now skips items with no net, and copper with no net stays under the clearance rule. The BOM has every part JLCPCB would place; PS1 and the two wires are left out. `hue-simple-switch-mains-panel-with-ps1-bom.csv` and `-cpl.csv` add PS1 (C209903, bottom, rotation 180) only to see it in JLCPCB's preview. Its pads match LCSC's footprint: 5.0, 29.4, 5.2 and 10.2, with the pad centre on the case centre. Rotations in the CPL were not checked in JLCPCB's preview.
 
 3D to the XIAO, from model numbers: F1 body 9.20, RV1 body 8.31, mains copper about 12.0. M
 
@@ -48,7 +48,7 @@ The closest pair is J2's mounting tab, copper with no net: 6.13 to F1, 6.15 to R
 PS1 0 to 15.0 (D). Board 15.0 to 16.6. F1 top 19.7, RV1 21.3, J2 with housing 25.2 (D), socket 25.5 (D), XIAO 28.0 to 29.0, USB-C top 32.3, **margin 3.7** (approximate). Room for the wires to bend between the mated J2 and the XIAO: 2.8.
 
 ## DRC and rule proof
-`kicad-cli pcb drc --refill-zones --save-board --severity-all --format json -o reports/drc.json v2-fit.kicad_pcb`
+`kicad-cli pcb drc --refill-zones --save-board --severity-all --format json -o reports/drc.json hue-simple-switch-mains.kicad_pcb`
 
 Unconnected **0**. Clearance 0, creepage 0, shorts 0, edge 0, keepout 0. Others: `courtyards_overlap` 12 (pads and bodies do not touch; smallest body gaps J2 to socket 0.32, R11 and R12 to socket 0.49). The sockets no longer cover PS1's DC pads: the XIAO moved 0.6 mm left for that, and its USB-C end sits 0.6 mm inside the box.
 

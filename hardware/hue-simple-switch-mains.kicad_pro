@@ -264,7 +264,7 @@
     "pinned_symbol_libs": []
   },
   "meta": {
-    "filename": "v2-fit-panel.kicad_pro",
+    "filename": "hue-simple-switch-mains.kicad_pro",
     "version": 3
   },
   "net_settings": {
@@ -366,13 +366,7 @@
     "bus_aliases": {},
     "legacy_lib_dir": "",
     "legacy_lib_list": [],
-    "top_level_sheets": [
-      {
-        "filename": "v2-fit.kicad_sch",
-        "name": "v2-fit",
-        "uuid": "00000000-0000-0000-0000-000000000000"
-      }
-    ]
+    "top_level_sheets": []
   },
   "sheets": [],
   "text_variables": {},

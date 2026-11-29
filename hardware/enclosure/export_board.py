@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PCB = os.path.join(HERE, "..", "v2-fit.kicad_pcb")
+PCB = os.path.join(HERE, "..", "hue-simple-switch-mains.kicad_pcb")
 OUT = os.path.join(HERE, "board")
 CLI = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "KiCad", "10.0", "bin", "kicad-cli.exe")
 

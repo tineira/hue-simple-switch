@@ -1,4 +1,4 @@
-"""Measure the saved board, independently of DRC: reads v2-fit.kicad_pcb and writes
+"""Measure the saved board, independently of DRC: reads hue-simple-switch-mains.kicad_pcb and writes
 reports/measure.json. Distances are from copper shapes in the file; the part bodies
 standing above the board use the same numbers build.py gave the 3D models."""
 import itertools
