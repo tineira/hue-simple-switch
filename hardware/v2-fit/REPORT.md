@@ -1,8 +1,8 @@
 # Mains board v2: routed, soldered wires, all SMD but PS1
 
-**Do not build this yet.** Prototypes were ordered on 2026-11-01 and none has been assembled or tested. They were ordered from the files in `panel/`, unchanged since commit 32dfc4e (Gerber zip sha256 begins b4a389465dc5f92d).
+**Status: experimental.** Prototypes were ordered on 2026-11-01 from the files in `panel/`, unchanged since commit 32dfc4e (Gerber zip sha256 begins b4a389465dc5f92d). The maintainer assembled one, installed it in a wall wired for two switches, and it works (2026-11-28). That is one board and one installation: no insulation test and no lab test.
 
-**Routed and connected. Mains isolation passes on the design files and on the copper Gerbers.** A 3-up panel exists in `panel/`, but no part below has been tested. Uncertified, AI-assisted mains design. Nothing here is proof of safety. Tags: **M** measured from the files, **D** datasheet or distributor, **A** assumed.
+**Routed and connected. Mains isolation passes on the design files and on the copper Gerbers.** A 3-up panel is in `panel/`. Beyond that one board in use, nothing below has been tested. Uncertified, AI-assisted mains design. Nothing here is proof of safety. Tags: **M** measured from the files, **D** datasheet or distributor, **A** assumed.
 
 ## Arrangement
 Board 37.9 x 23.65 lying flat. PS1 sits flat against its underside, with no spacer, moved 4 mm toward +x. L and N are wires soldered through two holes at the -x end, beside PS1's case. Mains parts sit left of a 1 mm slot; everything else sits right of it. PS1 is the only electrical link, and two copper-free bridges remain at the long edges (2.8 mm each). The XIAO lies long-axis along the box, USB toward +x, on SMD sockets and standard headers. J2 runs along the slot, under the XIAO's left end, and its wires bend out from under the XIAO.
@@ -89,10 +89,10 @@ Not possible beyond 0.13 mm. Its tab is 6.13 from F1 and 6.15 from RV1, and RV1 
 - **Wire bend:** 7 wires bend within 2.8 mm under the XIAO. Tomas fitted them on 2026-11-28; a 1.5 mm OD wire would not fit. Input parts sit right beneath that space.
 - **PS1 flat:** nothing can be cleaned or inspected under it, and the GND pour lies against its case. Temperature in the closed box against its 60 C limit was not measured.
 - **No EMI filter:** Hi-Link says the 0.1 uF safety capacitor and the common mode choke cannot be left out to pass certification. This board has neither and is not certified.
-- Nothing on the board holds the wires. The tape over the grooves and over the J2 wires on the end face is their only strain relief; a pull test is still to do.
+- Nothing on the board holds the wires. The tape over the grooves and over the J2 wires on the end face is their only strain relief. On the first print a firm pull on L, N (in 1.5 wire) and the J2 wires did not reach the joints or the crimps (2026-11-28); not tried with 0.75 mm2.
 - 24 AWG is the connector's limit: crimped tails and a splice to thicker wire.
 - **F1 breaking capacity:** 50 A at 250 VAC. A hard short on a wall circuit can exceed that, and the datasheet does not cover it. The datasheet is for telecom equipment; it neither lists nor rules out mains input. Owner's choice on 2026-10-31: keep it for this prototype order. Schurter UMT-H (1500 A, C6384960) and Littelfuse 885 do not fit the mains area; BHFUSE BSMD2410C-1100T (100 A, 1 A, C49269485) fits but its rating and UL file are unconfirmed.
 - **F1 and surges:** Littelfuse says the 0.5 A part opens in the GR-1089 100 A surge tests. A strong surge can leave the switch dead, and F1 is soldered.
 
 ## Not verified
-No insulation test, no physical parts, not opened in the KiCad window, no schematic. Socket pads match Hanxia's drawing of the 1x6 part (1.02 x 3.0, 6.0 overall, type B stagger); the 1x2 part has no drawing here, and its pads are 3.17 long in LCSC's footprint, 3.0 here. Panel tab strength is not tested, and the mouse bites of the upper left tab sit 1.0 from RV1's N pad, which meets the edge rule with nothing to spare.
+No insulation test, one assembled board, not opened in the KiCad window, no schematic. Socket pads match Hanxia's drawing of the 1x6 part (1.02 x 3.0, 6.0 overall, type B stagger); the 1x2 part has no drawing here, and its pads are 3.17 long in LCSC's footprint, 3.0 here. Panel tab strength is not tested, and the mouse bites of the upper left tab sit 1.0 from RV1's N pad, which meets the edge rule with nothing to spare.
