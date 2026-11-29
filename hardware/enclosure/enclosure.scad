@@ -1,160 +1,226 @@
-// hue-simple-switch mains carrier: printable enclosure (OpenSCAD 2021+).
+// hue-simple-switch mains board v2: printable enclosure (OpenSCAD 2021+).
+// Outside about 38.3 x 24.05 x 35.5 mm with the tape, plus the J2 wires folded over the USB end;
+// they carry on down past the floor into the wall box, like L and N.
+// First print assembled on 2026-11-28 (two-switch wiring): closes, fits between the modules,
+// and a firm pull on L, N and the J2 wires does not reach the joints.
 //
-// Two parts, printed flat side down, no supports:
-//   base - the deep part under the board: power module, terminals, fuse.
-//          Holds the board on posts. Wire holes in the side wall, screw
-//          access holes in the floor.
-//   lid  - the shallow cap over the XIAO. USB-C cut-out, window over the
-//          BOOT/RESET buttons and the LED.
-// The lid's skirt slides over a step at the top of the base wall and clicks
-// onto two ridges on the straight sides.
+// Installed in a Chilean wall plate between two switch modules: the XIAO faces the plate,
+// PS1 faces the wall box. The width between the modules is the tight dimension, so the
+// printed parts follow the board's outline and only the tape adds to it.
 //
-// Render one part:  openscad -o base.stl -D 'part="base"' enclosure.scad
-// Coordinates are the PCB's (mm from the board centre, x right, y DOWN as in
-// KiCad); the model is mirrored at the end so it matches the real board seen
-// from the XIAO side. z = 0 is the outside of the base floor.
+// Two printed parts, then polyimide tape:
+//   tray - under the board: holds PS1. PS1 is flush with the board on two sides, so its own
+//          case is the side of the tray there. L and N run down the outside of its -x end,
+//          each in an open groove, into the wall box.
+//   cap  - over the board: the wall through the board's slot, and a roof just over the XIAO's
+//          USB-C that holds the XIAO down. No marks on it. J2's wires run under the XIAO
+//          toward +x and leave through a slot in the end wall that runs from the board up to
+//          the roof, so the cap goes straight down past the USB-C shell. A USB-C cable plugs in
+//          with the cap on (first print, 2026-11-28). Plug it in only with the mains disconnected;
+//          updates in the box are over Wi-Fi.
+// Where a part sits almost against the board's edge (RV1, J2's tab, the 1x6 socket's feet, D1,
+// C2 and R11), the cap has a side window instead of a wall thinner than min_wall.
+// Two wraps of tape: the main one round the cap, the board's edge and the top of the tray, a
+// narrower one round the rest of the tray. They hold the parts together, cover the windows, and
+// trap the J2 wires on the +x end face and L and N in their grooves: the tape is the strain relief
+// of both sets of wires, and the only cover over RV1 in its window and over L and N in their
+// pockets under the board. To open the box, cut the tape on J2's long side (the other one has
+// RV1's window).
 //
-// Print in a flame-retardant or at least heat-resistant plastic (PC, ASA,
-// PETG; ideally a V-0 rated grade). Not PLA: it creeps when warm.
+// The cap cannot close on a XIAO seated one pin off: the slot wall stops one side and
+// the end wall the other.
+//
+// Render one part:  openscad -o cap.stl -D 'part="cap"' enclosure.scad
+// Coordinates are the board's (build.py, KiCad: x right, y DOWN, about the box centre),
+// mirrored at the end so the parts match the real board seen from the XIAO side.
+// z = 0 is the board's top face.
+//
+// Print in a flame-retardant or at least heat-resistant plastic (PC, ASA, PETG; ideally
+// a V-0 grade), not PLA. Cap with its roof down, tray with its floor down. No supports and
+// no bridges.
 
-part = "both";          // "base", "lid", "both" (assembled view), "print" (both, side by side)
+part = "assembly";      // "cap", "tray", "assembly", "open", "section", "print"
+section_y = 0.83;       // "section": the cut, y up as in board.scad; 0.83 is the XIAO's centre
+marks = true;           // L and N engraved on the tray's floor (check.py turns them off to measure walls)
 
-/* [Board] */
-board_r      = 26.0;    // round ends
-board_half_w = 21.0;    // straight sides at x = +-21
-board_t      = 1.6;
+/* [Outside] */
+tape     = 0.2;         // tape stack per side: 3 turns of about 0.06
+tape_w   = 19;          // main wrap (assumed 19 mm): z -9.6 to 9.4, over the side windows, the J2
+tape_z   = -9.6;        // wires' exit and the top of the L/N grooves
+tape2_w  = 8;           // second wrap round the tray, below the first: over the rest of the grooves
+                        // and the J2 wires on the end face
+min_wall = 0.8;         // two lines with a 0.4 nozzle
+out_z    = 35.5;       // roof just over the USB-C
 
-/* [Enclosure] */
-gap        = 0.4;       // board edge to inner wall
-wall       = 1.6;
-floor_t    = 1.2;
-roof_t     = 1.2;
-below      = 16.0;      // floor to board underside (power module is 15 mm)
-above      = 6.0;       // board top to roof inside (XIAO + USB-C is ~4.5 mm)
-step_h     = 2.4;       // height of the lid/base overlap
-fit        = 0.15;      // clearance of the sliding fit, per side
-post_d     = 2.6;
+/* [Wires] */
+mains_wire = 2.8;       // about 2.8 outside (assumed); 1.5 wire fit and held on the first print
+j2_wire    = 1.3;       // J2 tails: JST takes 0.8 to 1.5 outside
+n_wires    = 7;
 
-$fn = 64;
+/* [Stack, from build.py] */
+board    = [-18.9, -11.85, 19.0, 11.8];
+board_t  = 1.6;
+slot     = [-6.75, -5.75, -9.0, 9.0];
+floor_t  = 1.2;
+roof_t   = 1.2;
+ps1_h    = 15;
+ps1_x0   = -15;         // case, x: -15 to 19, y: -11.85 to 8.15
+ps1_y1   = 8.15;
+wire_l   = [-16.6, 8.0];
+wire_n   = [-16.6, 3.0];
+xiao     = [-3.94, -9.72, 17.10, 8.06];     // board outline
+xiao_z   = 11.4;
+usb_top  = 15.7;
+usb_y    = -0.83;
+usb_z    = 14.05;
+xiao_t_max = 1.6;       // usb_top and usb_z hold for build.py's 1.0; Seeed's 3D model gives 1.25
 
-// derived
-in_r   = board_r + gap;
-in_w   = board_half_w + gap;
-out_r  = in_r + wall;
-out_w  = in_w + wall;
-z_bb   = floor_t + below;          // board bottom
-z_bt   = z_bb + board_t;           // board top
-z_top  = z_bt + above + roof_t;    // outside of the roof
-z_join = z_bt;                     // where the lid meets the base
+$fn = 48;
 
-echo(str("Outside: ", 2 * out_w, " x ", 2 * out_r, " mm, height ", z_top, " mm"));
+use <board.scad>
 
-// ---------------------------------------------------------------- features
-// Wire entries (x or y of the terminal pins, from the PCB), z below the board.
-// Opening heights from the Kefa KF128-5.08 and KF350-3.5 drawings.
-j1_pins = [-12.74, -7.66];            // L, N at the right wall
-j2_pins = [1.0, 4.5, 8.0, 11.5];      // D0..D3 at the right wall
-j3_pins = [11.4, 7.9, 4.4];           // D4, D5, GND at the bottom (y+) wall
-j1_hole = 3.6;  j1_z = z_bb - 4.2;
-jl_hole = 3.0;  jl_z = z_bb - 2.4;
+// derived: the plastic follows the board's outline
+xl = board[0];
+xr = board[2];
+yl = board[1];
+yh = board[3];
+z_floor = -board_t - ps1_h - floor_t;
+z_top   = z_floor + out_z;
+z_ceil  = z_top - roof_t;
 
-// Screwdriver access in the floor, over each terminal screw (the screws sit
-// above the pins on these blocks): [x, y, length, width, angle]
-screws = concat(
-    [for (y = j1_pins) [15.9, y, 3.6, 3.6, 0]],
-    [for (y = j2_pins) [15.9, y, 3.0, 3.0, 0]],
-    [for (x = j3_pins) [x, 17.5, 3.0, 3.0, 90]]);
+echo(str("Outside with the tape: ", xr - xl + 2 * tape, " x ", yh - yl + 2 * tape, " x ", out_z, " mm"));
 
-// Board supports, bottom side (free spots on the PCB)
-base_posts = [[-14.0, -21.0], [-4.0, -22.0], [-8.0, 21.8], [19.6, -2.9], [16.5, 17.8]];
-// Hold-downs from the roof, top side
-lid_posts  = [[14.6, -2.0], [1.0, -9.0], [-10.0, 21.8], [8.0, 21.6]];
+// mains chamber, slot wall, low-voltage chamber
+m_x = [-18.1, -7.0];
+m_y = [-11.0, 10.95];
+lv_x = [-5.5, 17.35];
+lv_y = [-10.1, 8.35];
+usb_shell_top = usb_top + xiao_t_max - 1;      // highest part of the XIAO, at the thickest board
 
-// USB-C on the XIAO (left edge) and the button/LED window
-usb_y = 2.8;  usb_w = 12.6;  usb_h = 7.2;  usb_zc = z_bt + 1.0 + 1.6;
-win   = [[-20.4, 2.8 - 7.5], [-15.2, 2.8 + 7.5]];   // x0,y0 .. x1,y1
+// J2's wires: one flat row centred under the USB-C, out of a slot in the end wall that runs from
+// the board up to the roof, so the cap goes straight down past the USB-C shell
+notch    = [usb_y - 5.35, usb_y + 5.35];        // y0, y1
+usb_w    = 8.94;                                // USB-C shell, Seeed's 3D model
 
-// ---------------------------------------------------------------- shapes
-module outline2d(r, w) { intersection() { circle(r = r); square([2 * w, 2 * r + 2], center = true); } }
+// L and N: grooves in the tray's -x end face, deep enough to keep the wire inside the outline
+groove_x  = xl + mains_wire;                    // groove bottom
+groove_w  = mains_wire + 0.4;
+pocket_h  = 4.4;                                // under the board: room for the wire to step out
 
-module shell(z0, z1, r_out, w_out, r_in, w_in) {
-    difference() {
-        translate([0, 0, z0]) linear_extrude(z1 - z0) outline2d(r_out, w_out);
-        translate([0, 0, z0 - 1]) linear_extrude(z1 - z0 + 2) outline2d(r_in, w_in);
-    }
+assert(ps1_x0 - 0.15 - groove_x >= min_wall - 1e-6, "wall between the L/N grooves and PS1");
+assert(notch[1] - notch[0] >= usb_w + 0.6, "the USB-C shell must pass through the J2 slot");
+assert(notch[1] - notch[0] >= n_wires * j2_wire + 1, "J2 notch too narrow for the wires");
+assert(m_x[0] - xl >= min_wall - 1e-6 && m_y[0] - yl >= min_wall - 1e-6 && yh - m_y[1] >= min_wall - 1e-6,
+       "mains chamber walls");
+assert(lv_y[0] - yl >= min_wall - 1e-6 && yh - lv_y[1] >= min_wall - 1e-6 && xr - lv_x[1] >= min_wall - 1e-6,
+       "low-voltage chamber walls");
+assert(z_ceil >= usb_shell_top + 0.2 - 1e-6 && z_ceil <= usb_shell_top + 0.25,
+       "the roof sits 0.2 over the USB-C shell and holds the XIAO down");
+assert(tape_z + tape_w >= 9.0 + 0.3, "the tape must cover the side windows (highest: J2, 9.0)");
+assert(tape_z <= -board_t - pocket_h - 1, "the tape must cover the top of the L/N grooves");
+assert(abs(tape_z - tape2_w - z_floor) < 1.01, "the second wrap must reach down to the floor");
+
+module box(x0, x1, y0, y1, z0, z1) {
+    translate([x0, y0, z0]) cube([x1 - x0, y1 - y0, z1 - z0]);
 }
 
-module wire_holes() {
-    for (y = j1_pins) translate([in_w - 1, y, j1_z]) rotate([0, 90, 0]) cylinder(d = j1_hole, h = wall + 3);
-    for (y = j2_pins) translate([in_w - 1, y, jl_z]) rotate([0, 90, 0]) cylinder(d = jl_hole, h = wall + 3);
-    for (x = j3_pins) translate([x, 0, jl_z]) rotate([-90, 0, 0]) cylinder(d = jl_hole, h = out_r + 2);
-}
-
-module usb_cut() {
-    translate([-out_w - 1, usb_y - usb_w / 2, usb_zc - usb_h / 2])
-        cube([wall + gap + 2, usb_w, usb_h]);
-}
-
-// ---------------------------------------------------------------- base
-module base() {
+// ---------------------------------------------------------------- cap
+module cap_raw() {
     difference() {
         union() {
-            // floor
-            linear_extrude(floor_t) outline2d(out_r, out_w);
-            // wall, with the outer step at the top for the lid skirt
-            shell(0, z_join - step_h, out_r, out_w, in_r, in_w);
-            shell(z_join - step_h, z_join, out_r - wall / 2 - fit, out_w - wall / 2 - fit, in_r, in_w);
-            // click ridges on the straight sides
-            for (s = [-1, 1]) translate([s * (out_w - wall / 2 - fit), 0, z_join - step_h / 2])
-                rotate([90, 0, 0]) cylinder(d = 0.9, h = 16, center = true, $fn = 16);
-            // board supports
-            for (p = base_posts) translate([p[0], p[1], 0]) cylinder(d = post_d, h = z_bb);
+            difference() {
+                box(xl, xr, yl, yh, 0, z_top);
+
+                box(m_x[0], m_x[1], m_y[0], m_y[1], -1, z_ceil);
+                box(lv_x[0], lv_x[1], lv_y[0], lv_y[1], -1, z_ceil);
+
+                // side windows: parts too close to the edge for a min_wall wall; the tape covers them
+                box(-17.1, -8.6, yl - 1, -10.9, -1, 5.0);       // RV1 (mains)
+                box(0.6, 12.6, yl - 1, -9.9, -1, 0.7);          // the 1x6 socket's feet
+                box(15.3, xr + 1, -11.0, 7.3, -1, 4.2);         // D1, C2, R11 and PS1's DC pins
+                box(-3.0, 2.7, 8.3, yh + 1, -1, 9.0);           // J2's tab and housing
+                box(-3.0, 2.7, 8.3, 9.1, -1, xiao_z - 0.2);     // pin 1's wire leaving the housing
+                box(2.4, 15.0, 8.3, 10.0, -1, 1.5);            // input parts and socket pads by J2's side
+
+                // J2's wires: slot in the end wall, from the board up to the roof
+                box(lv_x[1] - 0.1, xr + 1, notch[0], notch[1], -1, z_ceil);
+            }
+            // tongue through the slot, down to PS1's case
+            box(-6.65, -5.85, slot[2] + 0.3, slot[3] - 0.3, -board_t + 0.1, 0.1);
         }
-        wire_holes();
-        usb_cut();
-        for (s = screws) translate([s[0], s[1], -1]) rotate([0, 0, s[4]])
-            hull() for (d = [-1, 1]) translate([d * (s[2] - s[3]) / 2, 0, 0]) cylinder(d = s[3], h = floor_t + 2);
-        // "MAINS" mark on the floor (reads correctly from outside, below)
-        translate([-6, -10, -0.01]) linear_extrude(0.4)
-            text("MAINS 100-240V~", size = 2.6, halign = "center", valign = "center", font = "Liberation Sans:style=Bold");
     }
 }
 
-// ---------------------------------------------------------------- lid
-module lid() {
+// ---------------------------------------------------------------- tray
+module tray_raw() {
     difference() {
-        union() {
-            // roof
-            translate([0, 0, z_top - roof_t]) linear_extrude(roof_t) outline2d(out_r, out_w);
-            // wall above the joint
-            shell(z_join, z_top, out_r, out_w, in_r, in_w);
-            // skirt over the base step
-            shell(z_join - step_h, z_join, out_r, out_w, out_r - wall / 2, out_w - wall / 2);
-            // hold-downs
-            for (p = lid_posts) translate([p[0], p[1], z_bt]) cylinder(d = post_d, h = z_top - z_bt);
+        box(xl, xr, yl, yh, z_floor, -board_t);
+        // PS1: open at its two flush sides
+        box(ps1_x0 - 0.15, xr + 1, yl - 1, ps1_y1 + 0.2, z_floor + floor_t, -board_t + 1);
+        for (p = [wire_l, wire_n]) {
+            // groove down the -x end face, open at the floor
+            box(xl - 1, groove_x, p[1] - groove_w / 2, p[1] + groove_w / 2, z_floor - 1, -board_t + 1);
+            // under the board: the wire steps out from its hole to the groove. Open to the outside
+            // and to PS1: here the tape is the only cover over L and N (Tomas, 2026-11-28)
+            box(xl - 1, ps1_x0, p[1] - groove_w / 2, p[1] + groove_w / 2, -board_t - pocket_h, -board_t + 1);
         }
-        usb_cut();
-        // grooves matching the base ridges
-        for (s = [-1, 1]) translate([s * (out_w - wall / 2 - fit), 0, z_join - step_h / 2])
-            rotate([90, 0, 0]) cylinder(d = 1.1, h = 17, center = true, $fn = 16);
-        // button / LED window over the XIAO's USB end
-        translate([win[0][0], win[0][1], z_top - roof_t - 1])
-            cube([win[1][0] - win[0][0], win[1][1] - win[0][1], roof_t + 2]);
-        translate([4, -16, z_top - 0.4]) mirror([0, 1, 0]) linear_extrude(1)
-            text("NO USB ON MAINS", size = 2.6, halign = "center", valign = "center", font = "Liberation Sans:style=Bold");
     }
 }
 
-// ---------------------------------------------------------------- output
-mirror([0, 1, 0]) {
-    if (part == "base") base();
-    else if (part == "lid") translate([0, 0, z_top]) rotate([180, 0, 0]) lid();   // roof down for printing
-    else if (part == "print") {
-        base();
-        translate([2 * out_w + 6, 0, z_top]) rotate([180, 0, 0]) lid();
-    } else {
-        color("SteelBlue") base();
-        color("LightGray", 0.6) lid();
-        color("DarkGreen") translate([0, 0, z_bb]) linear_extrude(board_t) outline2d(board_r, board_half_w);
+// ---------------------------------------------------------------- finished parts
+// x right, y up as seen from above, after the mirror. The cap carries no marks.
+module cap_finished() {
+    mirror([0, 1, 0]) cap_raw();
+}
+
+module tray_finished() {
+    // L and N beside their grooves, on the floor's outside
+    difference() {
+        mirror([0, 1, 0]) tray_raw();
+        if (marks) translate([0, 0, z_floor - 0.6]) linear_extrude(1)
+            for (w = [[wire_l, "L"], [wire_n, "N"]])
+                translate([w[0][0] + 3.6, -w[0][1]]) mirror([1, 0, 0])
+                    text(w[1], size = 2.2, halign = "center", valign = "center");
     }
+}
+
+// ---------------------------------------------------------------- views
+module tape_band() {
+    color("#c8822a", 0.45) mirror([0, 1, 0]) for (z = [[tape_z, tape_z + tape_w], [tape_z - tape2_w, tape_z]])
+        difference() {
+            box(xl - tape, xr + tape + j2_wire, yl - tape, yh + tape, z[0], z[1]);
+            box(xl, xr + j2_wire, yl, yh, z[0] - 1, z[1] + 1);
+        }
+}
+
+module show(lift_cap = 0, lift_tray = 0) {
+    translate([0, 0, lift_cap]) color("#d8d8d2") cap_finished();
+    translate([0, 0, lift_tray]) color("#9a9a92") tray_finished();
+}
+
+if (part == "cap") {
+    color("#d8d8d2") cap_finished();
+} else if (part == "tray") {
+    color("#9a9a92") tray_finished();
+} else if (part == "assembly") {
+    show();
+    board_model();
+    mains_wires();
+    j2_wires();
+    tape_band();
+} else if (part == "open") {
+    show(30, -22);
+    board_model();
+} else if (part == "section") {
+    // the case cut, the board and wires whole
+    difference() {
+        show();
+        translate([-30, section_y, -30]) cube([60, 30, 70]);
+    }
+    board_model();
+    mains_wires();
+    j2_wires();
+} else if (part == "print") {
+    translate([0, 16, z_top]) rotate([180, 0, 0]) cap_finished();
+    translate([0, 44, -z_floor]) tray_finished();
 }

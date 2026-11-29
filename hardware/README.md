@@ -5,10 +5,8 @@ electrical box, powered from the mains, reading the existing wall switches or
 buttons on D0 to D5. Firmware, pin map and console contract are unchanged: this
 is the same `hue-simple-switch`, with a different way to power and wire it.
 
-This page describes the current board, **v2**, in [`v2-fit/`](v2-fit/REPORT.md).
 Its full design notes, measurements and open questions are in
-[`v2-fit/REPORT.md`](v2-fit/REPORT.md). The first board, v1, is withdrawn: see
-[The first board (v1)](#the-first-board-v1-withdrawn).
+[`REPORT.md`](REPORT.md).
 
 > [!WARNING]
 > **Mains voltage can kill.** This is an uncertified design, produced with AI
@@ -36,7 +34,7 @@ Its full design notes, measurements and open questions are in
 > Read the full [Safety notice](https://hue.tineira.com/safety) and the
 > [weak points](#weak-points) before you order anything.
 
-![v2 board in the free space of its box, XIAO on top](v2-fit/renders/iso-1.png)
+![v2 board in the free space of its box, XIAO on top](renders/iso-1.png)
 
 The board with the XIAO seated, inside the outline of the box it was designed
 for (the frame). The power module, PS1, is the block underneath.
@@ -73,11 +71,11 @@ Isolation: everything connected to L or N keeps at least **6 mm** of clearance
 and creepage to all other copper. Measured on the design files and on the copper
 Gerbers, the closest pair is 6.13 mm (J2's mounting tab to F1). Mains copper is
 only 1.0 mm from the board edge and from the slot. The method and
-every figure are in [REPORT.md](v2-fit/REPORT.md#isolation-measured-two-ways).
+every figure are in [REPORT.md](REPORT.md#isolation-measured-two-ways).
 
 There is **no schematic**: `build.py` writes the board and its nets directly.
-The parts, values and nets are in [`v2-fit/build.py`](v2-fit/build.py) and the
-BOM in [`v2-fit/panel/`](v2-fit/panel/).
+The parts, values and nets are in [`build.py`](build.py) and the
+BOM in [`panel/`](panel/).
 
 The console's build guide has a short "can I use it?" check, a before-and-after
 wiring drawing and the installation order to show your electrician:
@@ -132,7 +130,7 @@ Wi-Fi range drops a lot; plastic boxes are better.
 
 ## Order assembled boards (JLCPCB)
 
-The order files are in [`v2-fit/panel/`](v2-fit/panel/): a 3-board panel
+The order files are in [`panel/`](panel/): a 3-board panel
 (70 × 88.95 mm; 5 panels make 15 boards).
 
 - `v2-fit-panel-gerbers.zip`: the Gerbers.
@@ -157,12 +155,11 @@ pad afterwards.
 
 ## Check the board
 
-[TESTING.md](TESTING.md) was written for the first board (v1); its test points
-and parts are not v2's. No check procedure has been written for v2 yet. The
-idea is the same: before the board ever sees mains, a multimeter check for
-shorts between the mains side and the low-voltage side, and a first power-up
-through a lamp in series. Passing such checks does not show that a board is
-safe: a multimeter did not find v1's defect.
+No check procedure has been written for this board yet. The idea: before the
+board ever sees mains, a multimeter check for shorts between the mains side and
+the low-voltage side, and a first power-up through a lamp in series. Passing
+such checks does not show that a board is safe: a multimeter cannot find an
+isolation gap that is too small, and it missed one on an earlier board.
 
 ## First setup (USB, never on mains)
 
@@ -227,7 +224,7 @@ the L and N tails and the switch wires coming out of it, ready to join.
 To open the box later, cut the tape on J2's long side: the other long side has
 RV1's window.
 
-![The closed box: tape, L and N at one end, the switch wires folded over the other](v2-fit/enclosure/preview-closed.png)
+![The closed box: tape, L and N at one end, the switch wires folded over the other](enclosure/preview-closed.png)
 
 ## Wire it
 
@@ -258,11 +255,11 @@ RV1's window.
 
 ## Print the enclosure
 
-![Exploded: cap, board with the XIAO, tray](v2-fit/enclosure/preview-open.png)
+![Exploded: cap, board with the XIAO, tray](enclosure/preview-open.png)
 
-- [`v2-fit/enclosure/enclosure-cap.stl`](v2-fit/enclosure/enclosure-cap.stl)
+- [`enclosure/enclosure-cap.stl`](enclosure/enclosure-cap.stl)
   (print it roof down) and
-  [`v2-fit/enclosure/enclosure-tray.stl`](v2-fit/enclosure/enclosure-tray.stl)
+  [`enclosure/enclosure-tray.stl`](enclosure/enclosure-tray.stl)
   (floor down). No supports and no bridges.
 - Plastic: **not PLA** (it softens and creeps in a warm wall box). Use PC, ASA
   or PETG; ideally a flame-retardant (UL 94 V-0) grade. The thinnest walls are
@@ -279,14 +276,14 @@ RV1's window.
   whole.
 - The printed parts follow the board's outline exactly; only the tape adds to
   it.
-- Source: [`v2-fit/enclosure/enclosure.scad`](v2-fit/enclosure/enclosure.scad)
+- Source: [`enclosure/enclosure.scad`](enclosure/enclosure.scad)
   (OpenSCAD). `part = "assembly"`, `"open"` or `"section"` shows the board
   inside it.
 
 ## Weak points
 
 The full list, with the numbers, is in
-[REPORT.md](v2-fit/REPORT.md#weak-points). In short:
+[REPORT.md](REPORT.md#weak-points). In short:
 
 - **No EMI filter.** Hi-Link says the module needs a 0.1 µF safety capacitor and
   a common mode choke to pass certification. This board has neither.
@@ -303,22 +300,29 @@ The full list, with the numbers, is in
   the temperature in the closed box against its 60 °C limit was not measured.
 - The switch wires lie over PS1's DC pins and close to D1, under the tape;
   whether they chafe there was not checked.
+- An earlier board, withdrawn in October 2026, had GND copper 1.5 mm from
+  mains copper. One passed multimeter checks, ran on mains and later failed.
+  Boards made from its files must not go on mains.
 
 ## Regenerate the files
 
 The board, panel and order files are generated. With KiCad 10's own Python:
 
 ```bash
-"$LOCALAPPDATA/Programs/KiCad/10.0/bin/python.exe" hardware/v2-fit/build.py
-"$LOCALAPPDATA/Programs/KiCad/10.0/bin/python.exe" hardware/v2-fit/panel.py
+"$LOCALAPPDATA/Programs/KiCad/10.0/bin/python.exe" hardware/build.py
+"$LOCALAPPDATA/Programs/KiCad/10.0/bin/python.exe" hardware/panel.py
 ```
 
 `build.py` writes the footprints, the board and its copper, runs DRC, exports
-the STEP model, renders `v2-fit/renders/` and runs `measure.py`. `panel.py` builds the 3-board
-panel and its JLCPCB files in `v2-fit/panel/`. Both stop on any clearance,
+the STEP model, renders `renders/` and runs `measure.py`. `panel.py` builds the 3-board
+panel and its JLCPCB files in `panel/`. Both stop on any clearance,
 creepage, edge, hole, keepout, short or unconnected error, and both run
 `proof.py`, which breaks each mains rule on a scratch copy and stops the build
-if DRC does not report it. The 6 mm rules are in `v2-fit/v2-fit.kicad_dru`.
+if DRC does not report it. The 6 mm rules are in `v2-fit.kicad_dru`, written
+from `pcb.py` and `build.py`. The KiCad project file `v2-fit.kicad_pro` is
+build.py's template for the project settings and net classes, so it stays in
+git. The project keeps its `v2-fit` file names: the order files were ordered
+under them.
 
 The enclosure: `enclosure.scad` in OpenSCAD
 (`openscad -o enclosure-cap.stl -D 'part="cap"' enclosure.scad`, and `"tray"`).
@@ -326,31 +330,15 @@ The enclosure: `enclosure.scad` in OpenSCAD
 the wire runs; `enclosure/export_board.py` rebuilds the board's STLs for
 `board.scad` from KiCad.
 
-You can open `v2-fit/v2-fit.kicad_pro` in KiCad 10 to look around; changes made
+You can open `v2-fit.kicad_pro` in KiCad 10 to look around; changes made
 there are lost at the next regeneration.
-
-## The first board (v1, withdrawn)
-
-The first board (screw terminals, a round base and a click-on lid, 46 × 56 ×
-26 mm) has a **known isolation defect: do not build it.** Its GND copper sits
-1.5 mm from mains copper on both layers, not the intended 6 mm, and DRC did not
-report it. One v1 board passed the checks in [TESTING.md](TESTING.md), ran on
-mains, and later failed; the cause is not proven. Its order files were
-withdrawn. Boards already made from them must not go on mains.
-
-Its sources stay for the record: `scripts/` (`build_all.py` stops on the
-defect), `kicad/`, `fab/`, `images/` and `enclosure/`. Do not generate order
-files from them.
 
 ## Credits and licenses
 
-- XIAO ESP32-C6 footprint (v1): from Seeed Studio's
-  [OPL_Kicad_Library](https://github.com/Seeed-Studio/OPL_Kicad_Library)
-  (CC BY-SA 4.0), reduced to the 14 edge pads in `kicad/lib/XIAO.pretty`.
-- Other symbols, footprints and 3D models: the KiCad libraries (CC BY-SA 4.0
-  with the KiCad libraries exception).
-- The board designs and enclosures (`v2-fit/`, `kicad/`, `fab/`, `enclosure/`,
-  `images/`) are [CERN-OHL-P-2.0](LICENSE), a permissive open hardware license
-  with a disclaimer written for physical hardware. The generator scripts
-  (`v2-fit/*.py`, `v2-fit/enclosure/*.py`, `scripts/`) are software and stay
-  MIT, like the rest of this repository.
+- Stock footprints and 3D models (resistors, capacitors, the diode, J2): the
+  KiCad libraries (CC BY-SA 4.0 with the KiCad libraries exception).
+- The board design and enclosure (the KiCad project files, `lib/`, `panel/`,
+  `renders/`, `reports/`, `enclosure/`) are [CERN-OHL-P-2.0](LICENSE), a
+  permissive open hardware license with a disclaimer written for physical
+  hardware. The generator scripts (`*.py`, `enclosure/*.py`) are software and
+  stay MIT, like the rest of this repository.
