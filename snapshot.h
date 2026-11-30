@@ -193,6 +193,11 @@ inline void snapshotOnScene(const char *obj, void *ctx) {
 }
 
 inline bool hueStreamResource(const HueCreds &c, const char *resource, JsonObjFn fn, void *ctx, int *countOut) {
+  if (gHueRepairActive) {
+    // A re-pair is waiting for this sync: fail the snapshot (register keeps the last good one).
+    LOG("Hue stream %s skipped: re-pair\n", resource);
+    return false;
+  }
   JsonDataSink sink;
   sink.onObject = fn;
   sink.ctx = ctx;

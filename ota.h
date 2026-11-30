@@ -20,6 +20,10 @@
 // reported as ota_error=size (fewer bytes than ota.size) and retried after an hour, like a stream
 // that ended early.
 //
+// Re-pair (gHueRepairActive) aborts a download at its next read: the slot is left unbootable
+// (Update.abort, the next Update.begin erases it), ota/dl is removed as after any attempt, and no
+// ota_error is sent or retry delay set, so the next poll's offer starts it again at once.
+//
 // The `ota` block itself is parsed in ota_offer.h (no device includes, covered by test/host).
 //
 // Heap: measured with a Hue call in flight during the download (spec §6): the largest free block
@@ -143,7 +147,8 @@ inline void otaPollAccepted() {
 }
 
 // Loop and Hue worker state, read without a lock: a stale read only moves the start by a poll.
-inline bool otaInputsQuiet() { return !gInputsBusy && hueWorkerIdle(); }
+// Not while a re-pair is waiting for this sync to end (huePairPoll): a download takes minutes.
+inline bool otaInputsQuiet() { return !gInputsBusy && hueWorkerIdle() && !gHueRepairActive; }
 
 inline bool otaShouldStart(const OtaOffer &o) {
   if (strcmp(o.version, FIRMWARE_VERSION) == 0) {
@@ -210,6 +215,11 @@ inline bool otaDownload(const OtaOffer &o) {
     return false;
   }
   const int len = http.getSize();
+  if (gHueRepairActive) {
+    http.end();
+    LOGLN("ota: re-pair, download not started");
+    return false;
+  }
   if (len != static_cast<int>(o.size)) {
     LOG("ota length %d, offer %u\n", len, static_cast<unsigned>(o.size));
     http.end();
@@ -237,9 +247,14 @@ inline bool otaDownload(const OtaOffer &o) {
   NetworkClient *s = http.getStreamPtr();
   size_t got = 0;
   bool writeFailed = false;
+  bool cancelled = false;
   unsigned long lastData = millis();
   const unsigned long t0 = lastData;
   while (got < o.size && http.connected()) {
+    if (gHueRepairActive) {
+      cancelled = true;
+      break;
+    }
     const int avail = s->available();
     if (avail <= 0) {
       if (millis() - lastData > kOtaStallMs) {
@@ -276,6 +291,11 @@ inline bool otaDownload(const OtaOffer &o) {
   http.end();
   otaMarkDownload(nullptr);
   LOG("ota %u of %u bytes in %lu ms\n", static_cast<unsigned>(got), static_cast<unsigned>(o.size), millis() - t0);
+  if (cancelled) {
+    Update.abort();
+    LOGLN("ota: download stopped for re-pair, next poll retries");
+    return false;
+  }
   if (writeFailed) {
     Update.abort();
     otaFail(o.version, "write", false);

@@ -1,6 +1,6 @@
 // Host tests for the JSON helpers (json_util.h), the config-poll parsers (recipes.h), the
 // update offer (ota_offer.h), the toggle switch's event rules (channel_input.h) and the Hue job
-// queue rules (hue_jobs.h).
+// queue rules (hue_jobs.h) and the Bridge subnet scan rules (hue_scan.h).
 // Plain C++ against the stubs in test/host/stubs; no board. Run with test/host/run.sh.
 
 #define LOG(...) ((void)0)
@@ -12,6 +12,7 @@
 #include "ota_offer.h"
 #include "channel_input.h"
 #include "hue_jobs.h"
+#include "hue_scan.h"
 
 #include <algorithm>
 #include <string>
@@ -845,6 +846,276 @@ static void testQueueToggleModeInOrder() {
   CHECK(q.n == 1 && q.e[0].event == HJ_OFF && q.e[0].flags == 0);
 }
 
+// ---------------------------------------------------------------------------------------------
+// hue_scan.h: Bridge subnet scan
+
+static std::vector<uint32_t> scanAll(HueScan &s) {
+  std::vector<uint32_t> out;
+  uint32_t ip = 0;
+  while (hueScanNext(s, &ip)) {
+    out.push_back(ip);
+    if (out.size() > 300) {
+      break;  // a runaway cursor fails the size checks instead of hanging
+    }
+  }
+  return out;
+}
+
+static std::string ipStr(uint32_t ip) {
+  char buf[16];
+  hueIp4Format(ip, buf);
+  return buf;
+}
+
+static void testScanSlash24() {
+  // TIN-1232: board 192.168.100.44, Bridge Pro at 192.168.100.12.
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0)));
+  const std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 253);  // 254 hosts minus the board itself
+  CHECK_STR(ipStr(hosts.front()), "192.168.100.1");
+  CHECK_STR(ipStr(hosts.back()), "192.168.100.254");
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 44)) == hosts.end());
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 0)) == hosts.end());
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 255)) == hosts.end());
+  CHECK(std::is_sorted(hosts.begin(), hosts.end()));
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 12)) - hosts.begin() == 11);
+  uint32_t ip = 0;
+  CHECK(!hueScanNext(s, &ip));  // stays done
+}
+
+static void testScanWideMaskCappedToOwn24() {
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(10, 0, 7, 9), hueIp4(255, 255, 0, 0)));
+  const std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 253);
+  CHECK_STR(ipStr(hosts.front()), "10.0.7.1");
+  CHECK_STR(ipStr(hosts.back()), "10.0.7.254");
+  // A /8 and a /0-like or broken mask fall back to the board's /24 too.
+  CHECK(hueScanBegin(s, hueIp4(10, 1, 2, 3), hueIp4(255, 0, 0, 0)));
+  CHECK(scanAll(s).size() == 253);
+  CHECK(hueScanBegin(s, hueIp4(10, 1, 2, 3), 0));
+  CHECK(scanAll(s).size() == 253);
+  CHECK(hueScanBegin(s, hueIp4(10, 1, 2, 3), hueIp4(255, 0, 255, 0)));  // not contiguous
+  CHECK(scanAll(s).size() == 253);
+}
+
+static void testScanNarrowMasks() {
+  HueScan s;
+  // /25, upper half: .129 to .254, board .200 skipped.
+  CHECK(hueScanBegin(s, hueIp4(192, 168, 1, 200), hueIp4(255, 255, 255, 128)));
+  std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 125);
+  CHECK_STR(ipStr(hosts.front()), "192.168.1.129");
+  CHECK_STR(ipStr(hosts.back()), "192.168.1.254");
+  // /30: two hosts, one is the board.
+  CHECK(hueScanBegin(s, hueIp4(172, 16, 0, 1), hueIp4(255, 255, 255, 252)));
+  hosts = scanAll(s);
+  CHECK(hosts.size() == 1);
+  CHECK_STR(ipStr(hosts[0]), "172.16.0.2");
+  // Board on the last host: the cursor still ends.
+  CHECK(hueScanBegin(s, hueIp4(172, 16, 0, 2), hueIp4(255, 255, 255, 252)));
+  hosts = scanAll(s);
+  CHECK(hosts.size() == 1);
+  CHECK_STR(ipStr(hosts[0]), "172.16.0.1");
+  // /31, /32 and no IP yet: nothing to scan.
+  CHECK(!hueScanBegin(s, hueIp4(172, 16, 0, 1), hueIp4(255, 255, 255, 254)));
+  CHECK(scanAll(s).empty());
+  CHECK(!hueScanBegin(s, hueIp4(172, 16, 0, 1), 0xFFFFFFFFu));
+  CHECK(scanAll(s).empty());
+  CHECK(!hueScanBegin(s, 0, hueIp4(255, 255, 255, 0)));
+  CHECK(scanAll(s).empty());
+}
+
+static void testScanTopOfAddressSpace() {
+  // The last /24 of the space: the cursor must not wrap past 255.255.255.254.
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(255, 255, 255, 1), hueIp4(255, 255, 255, 0)));
+  const std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 253);
+  CHECK_STR(ipStr(hosts.back()), "255.255.255.254");
+}
+
+static void testScanOnlyStoredBridge() {
+  HueScan s;
+  hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
+  CHECK(!hueScanHasPick(s));
+
+  // No stored id (after HUECLR): the first valid Bridge wins.
+  CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 12), "C42996FFFECA6703", ""));
+  CHECK(hueScanHasPick(s) && s.pickIp == hueIp4(192, 168, 100, 12));
+  CHECK_STR(s.pickId, "C42996FFFECA6703");
+
+  // Stored id set: another Bridge is never taken, not even as a fallback.
+  hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
+  CHECK(!hueScanOffer(s, hueIp4(192, 168, 100, 5), "001788FFFE000001", "c42996fffeca6703"));
+  CHECK(!hueScanHasPick(s));
+  // The stored one, any case, is accepted.
+  CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 12), "C42996FFFECA6703", "c42996fffeca6703"));
+  CHECK(s.pickIp == hueIp4(192, 168, 100, 12));
+
+  // An empty id is not a Bridge; a null stored id means none stored.
+  hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
+  CHECK(!hueScanOffer(s, hueIp4(192, 168, 100, 9), "", nullptr));
+  CHECK(!hueScanOffer(s, hueIp4(192, 168, 100, 9), nullptr, nullptr));
+  CHECK(!hueScanHasPick(s));
+  CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 9), "C42996FFFECA6703", nullptr));
+}
+
+// The TIN-1232 Bridge Pro's unauthenticated /api/config (shape of a real answer).
+static const char *kBridgeProConfig =
+    "{\"name\":\"Hue Bridge Pro\",\"datastoreversion\":\"182\",\"swversion\":\"1972004020\","
+    "\"apiversion\":\"1.72.0\",\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\","
+    "\"factorynew\":false,\"replacesbridgeid\":null,\"modelid\":\"BSB003\",\"starterkitid\":\"\"}";
+
+static void testBridgeConfigValid() {
+  char id[17] = "";
+  CHECK(hueBridgeConfigValid(kBridgeProConfig, id));
+  CHECK_STR(id, "C42996FFFECA6703");
+  // Square Bridge, upper-case MAC.
+  CHECK(hueBridgeConfigValid(
+      "{\"mac\":\"00:17:88:AB:CD:EF\",\"bridgeid\":\"001788fffeabcdef\",\"modelid\":\"BSB002\"}", id));
+  CHECK_STR(id, "001788fffeabcdef");
+
+  // A bridgeid alone (any HTTPS host could send one) is not enough.
+  CHECK(!hueBridgeConfigValid("{\"bridgeid\":\"C42996FFFECA6703\"}", id));
+  // Not a Bridge model.
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"RT-AX88U\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB00X\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003 \"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB-003\"}", id));
+  // MAC that does not give the bridgeid.
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:04\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFFCA6703\",\"modelid\":\"BSB003\"}", id));
+  // Malformed ids and MACs.
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA670\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA67031\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA67GZ\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4-29-96-ca-67-03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c42996ca6703\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:0x\",\"bridgeid\":\"C42996FFFECA670X\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid("", id));
+  CHECK(!hueBridgeConfigValid(nullptr, id));
+  CHECK(!hueBridgeConfigValid("<html>404</html>", id));
+}
+
+static std::string httpBody(const std::string &raw, int *code) {
+  std::vector<char> buf(raw.begin(), raw.end());
+  buf.push_back('\0');
+  char *body = nullptr;
+  *code = hueHttpParse(buf.data(), raw.size(), &body);
+  return body ? std::string(body) : std::string();
+}
+
+static void testHttpParse() {
+  int code = 0;
+  const std::string json = kBridgeProConfig;
+  std::string raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json;
+  CHECK(hueHttpComplete(raw.c_str(), raw.size()));
+  CHECK(!hueHttpComplete(raw.c_str(), raw.size() - 1));
+  CHECK_STR(httpBody(raw, &code), json);
+  CHECK(code == 200);
+
+  // Chunked, split inside a value: decoded back into one body, which validates.
+  const std::string c1 = json.substr(0, 100);
+  const std::string c2 = json.substr(100);
+  char hex1[16];
+  char hex2[16];
+  snprintf(hex1, sizeof(hex1), "%zx", c1.size());
+  snprintf(hex2, sizeof(hex2), "%zX;ext=1", c2.size());
+  raw = std::string("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n") + hex1 + "\r\n" + c1 +
+        "\r\n" + hex2 + "\r\n" + c2 + "\r\n0\r\n\r\n";
+  CHECK(hueHttpComplete(raw.c_str(), raw.size()));
+  CHECK(!hueHttpComplete(raw.c_str(), raw.size() - 2));
+  const std::string body = httpBody(raw, &code);
+  CHECK(code == 200);
+  CHECK_STR(body, json);
+  char id[17];
+  CHECK(hueBridgeConfigValid(body.c_str(), id));
+
+  // A chunked body cut off by the buffer cap keeps what arrived.
+  raw = std::string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") + hex1 + "\r\n" +
+        c1.substr(0, 40);
+  CHECK_STR(httpBody(raw, &code), c1.substr(0, 40));
+
+  // A huge chunk size keeps only what is in the buffer; a garbage size line ends the body.
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFFFFFFFF\r\n{\"a\":1}";
+  CHECK_STR(httpBody(raw, &code), "{\"a\":1}");
+  CHECK(code == 200);
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n{\"a\":1}\r\n0\r\n\r\n";
+  CHECK_STR(httpBody(raw, &code), "");
+  CHECK(code == 200);
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\nzz\r\nrest";
+  CHECK_STR(httpBody(raw, &code), "{\"a\":1}");
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5";  // size line not finished
+  CHECK_STR(httpBody(raw, &code), "");
+
+  // Other statuses, no Content-Length (read until close), and junk.
+  raw = "HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n";
+  CHECK(!hueHttpComplete(raw.c_str(), raw.size()));
+  httpBody(raw, &code);
+  CHECK(code == 302);
+  raw = "HTTP/1.0 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+  CHECK(hueHttpComplete(raw.c_str(), raw.size()));
+  CHECK_STR(httpBody(raw, &code), "");
+  CHECK(code == 404);
+  raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n";  // headers not finished
+  CHECK(!hueHttpComplete(raw.c_str(), raw.size()));
+  httpBody(raw, &code);
+  CHECK(code == -1);
+  raw = "SSH-2.0-OpenSSH_9.6\r\n";
+  httpBody(raw, &code);
+  CHECK(code == -1);
+  httpBody("", &code);
+  CHECK(code == -1);
+}
+
+static void testScanBudgetAndNetwork() {
+  // A step starts only if it still ends inside the budget.
+  CHECK(hueScanFits(0, 40000, 75));
+  CHECK(hueScanFits(39925, 40000, 75));
+  CHECK(!hueScanFits(39926, 40000, 75));
+  CHECK(hueScanFits(33500, 40000, 6500));
+  CHECK(!hueScanFits(33501, 40000, 6500));
+  CHECK(!hueScanFits(41000, 40000, 0));
+
+  HueScan s;
+  const uint32_t self = hueIp4(192, 168, 100, 44);
+  const uint32_t mask = hueIp4(255, 255, 255, 0);
+  hueScanBegin(s, self, mask);
+  CHECK(!hueScanNetChanged(s, true, self, mask));
+  CHECK(hueScanNetChanged(s, false, self, mask));                     // Wi-Fi dropped
+  CHECK(hueScanNetChanged(s, true, hueIp4(192, 168, 100, 45), mask));  // new lease
+  CHECK(hueScanNetChanged(s, true, hueIp4(10, 0, 0, 5), mask));        // other network
+  CHECK(hueScanNetChanged(s, true, self, hueIp4(255, 255, 0, 0)));     // other mask
+  CHECK(hueScanNetChanged(s, true, 0, 0));                             // no IP
+
+  // Worst case for a /24 at the firmware's numbers fits the 40 s budget with three full probes.
+  CHECK(253u * 75u + 3u * 6500u <= 40000u);
+}
+
+static void testIp4Format() {
+  CHECK_STR(ipStr(hueIp4(0, 0, 0, 0)), "0.0.0.0");
+  CHECK_STR(ipStr(hueIp4(255, 255, 255, 255)), "255.255.255.255");
+  CHECK_STR(ipStr(hueIp4(192, 168, 100, 12)), "192.168.100.12");
+  CHECK(hueIp4(192, 168, 1, 2) == 0xC0A80102u);
+}
+
 int main() {
   testGetString();
   testGetInt();
@@ -875,6 +1146,15 @@ int main() {
   testOtaOfferBadSha();
   testOtaOfferUrl();
   testOtaOfferSizeLimits();
+  testScanSlash24();
+  testScanWideMaskCappedToOwn24();
+  testScanNarrowMasks();
+  testScanTopOfAddressSpace();
+  testScanOnlyStoredBridge();
+  testBridgeConfigValid();
+  testHttpParse();
+  testScanBudgetAndNetwork();
+  testIp4Format();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;

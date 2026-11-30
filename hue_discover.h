@@ -2,12 +2,18 @@
 
 #include <string.h>
 #include <ESPmDNS.h>
+#include <NetworkClient.h>
+#include <NetworkClientSecure.h>
 #include <Preferences.h>
+#include <WiFi.h>
 #include "hue.h"
+#include "hue_scan.h"
 #include "json_util.h"
 
 // Discover the Bridge (mDNS _hue._tcp) and pair the application key.
 // IP and key are saved in NVS so a DHCP change does not require a rebuild.
+// Re-pair (HUEPAIR, BOOT hold) order: mDNS, cached IP, HUE_BRIDGE_IP, discovery.meethue.com, then
+// a scan of the board's own subnet (hue_scan.h).
 
 static const unsigned long kPairTimeoutMs = 90000;
 static const unsigned long kLongPressMs = 3000;
@@ -17,6 +23,51 @@ inline void (*gOnHueWait)() = nullptr;
 
 // Defined in led.h. The .ino includes it later; the linker resolves the call.
 bool ledPoll(unsigned long now);
+// Defined in hue_worker.h, which the .ino includes later.
+inline void hueWorkerPublishCreds();
+inline bool hueWorkerIdle();
+
+// Re-pair and the console task never run TLS at the same time (one TLS session on the C6).
+// The console task enters a sync only while no re-pair is active (consoleSyncEnter); a re-pair
+// step waits while a console sync is still running, and while a Hue job is still on the wire.
+// Both flags change under gHueTlsMux, so the check and the claim are one step for each side.
+// The wait is short: once gHueRepairActive is set, a running sync stops at its next step
+// (consoleDoSync, hueStreamResource) and an OTA download aborts at its next read (otaDownload);
+// the Hue worker takes no new jobs (hueJobPost) and the queued ones run with the cleared key,
+// which makes no call. What is left is the one call already on the wire: at most a Clip stream
+// (20 s timeout), a console request (15 s) or a Bridge PUT (8 s).
+inline portMUX_TYPE gHueTlsMux = portMUX_INITIALIZER_UNLOCKED;
+inline volatile bool gHueRepairActive = false;   // loop: HUEPAIR / BOOT-hold session running
+inline volatile bool gConsoleSyncActive = false;  // console task: inside consoleDoSync
+
+inline bool consoleSyncEnter() {
+  portENTER_CRITICAL(&gHueTlsMux);
+  const bool ok = !gHueRepairActive;
+  if (ok) {
+    gConsoleSyncActive = true;
+  }
+  portEXIT_CRITICAL(&gHueTlsMux);
+  return ok;
+}
+
+inline void consoleSyncLeave() {
+  portENTER_CRITICAL(&gHueTlsMux);
+  gConsoleSyncActive = false;
+  portEXIT_CRITICAL(&gHueTlsMux);
+}
+
+inline void hueRepairSetActive(bool on) {
+  portENTER_CRITICAL(&gHueTlsMux);
+  gHueRepairActive = on;
+  portEXIT_CRITICAL(&gHueTlsMux);
+}
+
+inline bool hueConsoleSyncRunning() {
+  portENTER_CRITICAL(&gHueTlsMux);
+  const bool busy = gConsoleSyncActive;
+  portEXIT_CRITICAL(&gHueTlsMux);
+  return busy;
+}
 
 inline bool hueLooksLikeIp(const String &s) {
   if (s.length() < 7 || s.indexOf('x') >= 0) {
@@ -124,6 +175,10 @@ inline bool hueDiscoverCloud() {
   String body;
   const int code = hueHttp("https://discovery.meethue.com/", "GET", nullptr, &body, false, false);
   LOG("discovery.meethue.com %d\n", code);
+  if (code == HTTP_CODE_TOO_MANY_REQUESTS) {
+    // Rate limited for this public IP: asking again only extends it. Re-pair goes on to the scan.
+    LOGLN("  meethue rate limited (429), not retrying");
+  }
   if (code != HTTP_CODE_OK) {
     return false;
   }
@@ -173,8 +228,26 @@ inline bool hueFindBridge() {
   return ok;
 }
 
-// HUEPAIR does not block the USB parser: one mDNS or one HTTP per usbPoll.
+// HUEPAIR does not block the USB parser: one mDNS, one HTTP, one scan TCP connect or one scan
+// probe per usbPoll.
 // gHuePairHold covers the blocking pair at boot so the step does not re-enter.
+
+// Subnet scan timing. A host that is not there (no ARP answer) costs the full connect timeout;
+// one that refuses 443 answers at once. Wi-Fi sleep is off (usb.h), so a LAN host answers well
+// inside 75 ms. A host that accepts 443 gets one probe (hueScanProbe): TCP connect <= 1.5 s, TLS
+// handshake <= 3 s, then the response is read until kHueProbeMaxMs after the probe started, so a
+// probe never takes longer than that. A connect or a probe starts only if it still ends inside
+// kHueScanBudgetMs (hueScanFits), so the scan always ends within the budget:
+// 253 x 75 ms = 19 s of connects for a /24 leaves 21 s, three full worst-case probes
+// (3 x 6.5 s) and the Bridge's own (about 1-2 s).
+static const int32_t kHueScanConnectMs = 75;
+static const unsigned long kHueScanBudgetMs = 40000;
+static const uint16_t kHueBridgePort = 443;
+static const int32_t kHueProbeConnectMs = 1500;
+static const unsigned long kHueProbeHandshakeS = 3;  // NetworkClientSecure takes seconds
+static const unsigned long kHueProbeMaxMs = 6500;    // connect + handshake + read, absolute
+static const size_t kHueProbeBufSize = 2048;         // headers + /api/config (about 0.5 KB)
+inline char gHueProbeBuf[kHueProbeBufSize];
 
 enum HuePairStep : uint8_t {
   HUE_PAIR_IDLE = 0,
@@ -184,6 +257,7 @@ enum HuePairStep : uint8_t {
   HUE_PAIR_PROBE_CONFIG,
   HUE_PAIR_CLOUD,
   HUE_PAIR_PROBE_CLOUD,
+  HUE_PAIR_SCAN,
   HUE_PAIR_BUTTON,
   HUE_PAIR_CONFIRM,
 };
@@ -196,6 +270,9 @@ inline bool gHueReady = false;
 inline String gHuePairCachedIp;
 inline unsigned long gHuePairStartMs = 0;
 inline unsigned long gHuePairNextPostMs = 0;
+inline HueScan gHueScan;
+inline unsigned long gHueScanStartMs = 0;
+inline uint32_t gHueScanOpenIp = 0;  // host that accepted 443, probed on the next step
 
 inline bool huePairBusy() {
   return gHuePairHold || gHuePairStep != HUE_PAIR_IDLE || gHuePairing;
@@ -403,13 +480,184 @@ inline void huePairAcceptProbe(const String &ip, const String &id, const char *h
     LOG("Bridge via cache %s\n", gHueBridgeIp.c_str());
   } else if (strcmp(how, "config") == 0) {
     LOG("Bridge via config.h %s\n", gHueBridgeIp.c_str());
+  } else if (strcmp(how, "scan") == 0) {
+    LOG("Bridge via subnet scan %s id=%s\n", gHueBridgeIp.c_str(), gHueBridgeId.c_str());
   } else {
     LOG("Bridge via cloud %s\n", gHueBridgeIp.c_str());
   }
   huePairBeginButton();
 }
 
+inline uint32_t hueIp4From(const IPAddress &a) { return hueIp4(a[0], a[1], a[2], a[3]); }
+
+inline IPAddress hueIp4Address(uint32_t ip) {
+  return IPAddress((uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8), (uint8_t)ip);
+}
+
+// Plain TCP only (no TLS): the client is closed before any probe opens its TLS session.
+inline bool hueScanPortOpen(uint32_t ip) {
+  NetworkClient client;
+  const bool open = client.connect(hueIp4Address(ip), kHueBridgePort, kHueScanConnectMs) == 1;
+  client.stop();
+  return open;
+}
+
+// GET https://<ip>/api/config with every part bounded (see the timing note above), the response
+// read into gHueProbeBuf and capped there, the connection closed after it (Connection: close).
+// True only for a Hue Bridge (hueBridgeConfigValid); its id goes to id (17 bytes).
+// No usbPoll inside: a probe blocks the loop for at most kHueProbeMaxMs.
+inline bool hueScanProbe(uint32_t ip, char *id) {
+  const unsigned long start = millis();
+  char host[16];
+  hueIp4Format(ip, host);
+  NetworkClientSecure client;
+  client.setInsecure();  // the Bridge's certificate is self-signed (LAN only, as hueHttpKey)
+  client.setHandshakeTimeout(kHueProbeHandshakeS);
+  if (!client.connect(hueIp4Address(ip), kHueBridgePort, kHueProbeConnectMs)) {
+    client.stop();
+    return false;
+  }
+  char req[96];
+  const int reqLen = snprintf(req, sizeof(req),
+                              "GET /api/config HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host);
+  if (reqLen <= 0 || reqLen >= (int)sizeof(req) ||
+      client.write((const uint8_t *)req, (size_t)reqLen) != (size_t)reqLen) {
+    client.stop();
+    return false;
+  }
+  size_t n = 0;
+  while (n < kHueProbeBufSize - 1 && (unsigned long)(millis() - start) < kHueProbeMaxMs) {
+    const int avail = client.available();
+    if (avail > 0) {
+      size_t want = kHueProbeBufSize - 1 - n;
+      if ((size_t)avail < want) {
+        want = (size_t)avail;
+      }
+      const int r = client.read((uint8_t *)gHueProbeBuf + n, want);
+      if (r > 0) {
+        n += (size_t)r;
+        if (hueHttpComplete(gHueProbeBuf, n)) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (!client.connected()) {
+      break;
+    }
+    delay(5);
+  }
+  client.stop();
+  char *body = nullptr;
+  const int code = hueHttpParse(gHueProbeBuf, n, &body);
+  const bool ok = code == HTTP_CODE_OK && hueBridgeConfigValid(body, id);
+  LOG("  scan %s HTTP %d%s (%lu ms)\n", host, code, ok ? " Bridge" : "",
+      (unsigned long)(millis() - start));
+  return ok;
+}
+
+inline bool hueScanNetworkChanged() {
+  return hueScanNetChanged(gHueScan, WiFi.status() == WL_CONNECTED, hueIp4From(WiFi.localIP()),
+                           hueIp4From(WiFi.subnetMask()));
+}
+
+// After meethue: scan the board's own subnet, or give up if there is nothing to scan.
+inline void huePairScanStart() {
+  gHueScanOpenIp = 0;
+  gHueScanStartMs = millis();
+  if (WiFi.status() != WL_CONNECTED ||
+      !hueScanBegin(gHueScan, hueIp4From(WiFi.localIP()), hueIp4From(WiFi.subnetMask()))) {
+    LOGLN("Subnet scan: no hosts");
+    huePairFailSearch();
+    return;
+  }
+  char a[16];
+  char b[16];
+  hueIp4Format(gHueScan.first, a);
+  hueIp4Format(gHueScan.last, b);
+  LOG("Subnet scan %s - %s\n", a, b);
+  gHuePairStep = HUE_PAIR_SCAN;
+}
+
+inline void huePairScanAccept() {
+  char ip[16];
+  hueIp4Format(gHueScan.pickIp, ip);
+  huePairAcceptProbe(String(ip), String(gHueScan.pickId), "scan");
+}
+
+inline void huePairScanGiveUp(const char *why) {
+  gHueScanOpenIp = 0;
+  LOG("Subnet scan: %s (%lu ms)\n", why, (unsigned long)(millis() - gHueScanStartMs));
+  huePairFailSearch();
+}
+
+// One host per call: a TCP connect (at most kHueScanConnectMs), or the probe of the host that
+// accepted on the previous call (at most kHueProbeMaxMs). usbPoll (and so the USB parser and
+// HUECLR) runs between calls.
+inline void huePairScanStep() {
+  if (hueScanNetworkChanged()) {
+    huePairScanGiveUp("Wi-Fi changed");
+    return;
+  }
+  const uint32_t elapsed = (uint32_t)(millis() - gHueScanStartMs);
+  if (gHueScanOpenIp != 0) {
+    const uint32_t ip = gHueScanOpenIp;
+    gHueScanOpenIp = 0;
+    if (!hueScanFits(elapsed, kHueScanBudgetMs, kHueProbeMaxMs)) {
+      huePairScanGiveUp("budget spent");
+      return;
+    }
+    char id[17];
+    const bool bridge = hueScanProbe(ip, id);
+    if (gHuePairCancel) {
+      gHuePairStep = HUE_PAIR_IDLE;
+      gHuePairing = false;
+      return;
+    }
+    if (bridge && hueScanNetworkChanged()) {
+      huePairScanGiveUp("Wi-Fi changed");
+      return;
+    }
+    if (bridge) {
+      LOG("  scan bridgeid=%s\n", id);
+      if (hueScanOffer(gHueScan, ip, id, gHueBridgeId.c_str())) {
+        huePairScanAccept();
+      } else {
+        LOGLN("  not the stored Bridge, skipped");
+      }
+    }
+    return;
+  }
+  uint32_t ip = 0;
+  if (!hueScanFits(elapsed, kHueScanBudgetMs, (uint32_t)kHueScanConnectMs)) {
+    huePairScanGiveUp("budget spent");
+    return;
+  }
+  if (!hueScanNext(gHueScan, &ip)) {
+    huePairScanGiveUp("no Bridge");
+    return;
+  }
+  if (hueScanPortOpen(ip)) {
+    gHueScanOpenIp = ip;
+  }
+}
+
+inline void huePairPollStep();
+
+// The session's console-TLS guard ends when the step machine is back at idle (pairing done,
+// failed, cancelled, HUECLR).
 inline void huePairPoll() {
+  if (!gHuePairHold && gHuePairStep != HUE_PAIR_IDLE && !gHuePairCancel &&
+      (hueConsoleSyncRunning() || !hueWorkerIdle())) {
+    return;  // a console sync or a Hue job still holds a TLS session: wait for it
+  }
+  huePairPollStep();
+  if (gHueRepairActive && gHuePairStep == HUE_PAIR_IDLE) {
+    hueRepairSetActive(false);
+  }
+}
+
+inline void huePairPollStep() {
   if (gHuePairHold || gHuePairStep == HUE_PAIR_IDLE) {
     return;
   }
@@ -487,7 +735,7 @@ inline void huePairPoll() {
         return;
       }
       if (!found) {
-        huePairFailSearch();
+        huePairScanStart();
         return;
       }
       gHuePairStep = HUE_PAIR_PROBE_CLOUD;
@@ -500,9 +748,17 @@ inline void huePairPoll() {
         huePairAcceptProbe(ip, id, "cloud");
         return;
       }
-      huePairFailSearch();
+      if (gHuePairCancel) {
+        gHuePairStep = HUE_PAIR_IDLE;
+        gHuePairing = false;
+        return;
+      }
+      huePairScanStart();
       return;
     }
+    case HUE_PAIR_SCAN:
+      huePairScanStep();
+      return;
     case HUE_PAIR_BUTTON: {
       const unsigned long now = millis();
       if (gHuePairNextPostMs != 0 && (long)(gHuePairNextPostMs - now) > 0) {
@@ -571,6 +827,9 @@ inline void huePairSessionBegin() {
   gHueBridgeMissing = false;
   gHuePairing = false;
   gHuePairCachedIp = gHueBridgeIp;
+  // Keep the console task out from here on, and hand it (and the Hue worker) the cleared key now.
+  hueRepairSetActive(true);
+  hueWorkerPublishCreds();
   gHuePairStep = HUE_PAIR_MDNS;
   LOGLN("Re-pair requested");
   ledPoll(millis());

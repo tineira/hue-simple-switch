@@ -367,17 +367,21 @@ inline void consoleDoSync() {
   // With recipes, refresh the topology at most hourly, however often the console asks for a poll.
   // Timed from the poll start, so the hourly fallback poll still registers every time.
   const unsigned long now = gConsoleLastPollMs;
+  // A re-pair waits for this sync (huePairPoll): stop at the next step once it has asked.
+  if (gHueRepairActive) {
+    return;
+  }
   if (gConsoleBootSyncDone &&
       (!gConsoleRegistered || (count > 0 && now - gConsoleLastRegisterMs >= kPollArmedMs))) {
     gConsoleLastRegisterMs = now;
     consoleRegister(creds);
   }
-  if (gNvsEpoch != epoch) {
+  if (gNvsEpoch != epoch || gHueRepairActive) {
     return;
   }
   consoleFetchConfig();
   // The poll's connection is closed and its body freed: the download runs alone (spec §4.1).
-  if (gNvsEpoch == epoch && consoleConfigured()) {
+  if (gNvsEpoch == epoch && consoleConfigured() && !gHueRepairActive) {
     otaMaybeApply();
   }
   gOtaOfferValid = false;
@@ -385,6 +389,11 @@ inline void consoleDoSync() {
 
 inline void consoleWorkerTask(void *) {
   for (;;) {
+    // Not during a re-pair (its TLS would overlap ours): requests wait until it has ended.
+    if (!consoleSyncEnter()) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
     bool run = false;
     if (gNeedConsoleSync) {
       gNeedConsoleSync = false;
@@ -412,6 +421,7 @@ inline void consoleWorkerTask(void *) {
       gConsolePolledBoot = true;
       consoleDoSync();
     }
+    consoleSyncLeave();
     vTaskDelay(pdMS_TO_TICKS(100));
   }
 }

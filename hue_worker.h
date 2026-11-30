@@ -123,6 +123,12 @@ inline bool hueJobPost(size_t i, uint8_t event, uint8_t flags) {
   if (i >= kChannelCount) {
     return false;
   }
+  // During a re-pair there is no key to call the Bridge with, and the re-pair waits for the
+  // worker (huePairPoll): drop new gestures. A release still goes through, to end a dim hold.
+  if (gHueRepairActive && event != HJ_RELEASE) {
+    LOG("%s %s dropped: re-pair\n", kChannels[i].id, hueJobEventName(event));
+    return false;
+  }
   HueJobEntry e = {event, flags, millis(), gNvsEpoch};
   bool ok = false;
   portENTER_CRITICAL(&gHueJobMux);
