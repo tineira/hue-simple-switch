@@ -532,6 +532,8 @@ def main():
     measure.main()
     import proof
     proof.main()
+    import schematic
+    schematic.main()
     print("built")
 
 
