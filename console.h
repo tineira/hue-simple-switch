@@ -385,6 +385,11 @@ inline void consoleDoSync() {
 
 inline void consoleWorkerTask(void *) {
   for (;;) {
+    // Not during a re-pair (its TLS would overlap ours): requests wait until it has ended.
+    if (!consoleSyncEnter()) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
     bool run = false;
     if (gNeedConsoleSync) {
       gNeedConsoleSync = false;
@@ -412,6 +417,7 @@ inline void consoleWorkerTask(void *) {
       gConsolePolledBoot = true;
       consoleDoSync();
     }
+    consoleSyncLeave();
     vTaskDelay(pdMS_TO_TICKS(100));
   }
 }

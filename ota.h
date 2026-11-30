@@ -143,7 +143,8 @@ inline void otaPollAccepted() {
 }
 
 // Loop and Hue worker state, read without a lock: a stale read only moves the start by a poll.
-inline bool otaInputsQuiet() { return !gInputsBusy && hueWorkerIdle(); }
+// Not while a re-pair is waiting for this sync to end (huePairPoll): a download takes minutes.
+inline bool otaInputsQuiet() { return !gInputsBusy && hueWorkerIdle() && !gHueRepairActive; }
 
 inline bool otaShouldStart(const OtaOffer &o) {
   if (strcmp(o.version, FIRMWARE_VERSION) == 0) {

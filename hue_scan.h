@@ -2,30 +2,35 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "json_util.h"
 
 // Pure rules of the Bridge subnet scan (TIN-1232), the last fallback when mDNS, the cached IP,
 // HUE_BRIDGE_IP and discovery.meethue.com all fail. hue_discover.h runs the network part (a TCP
-// connect to 443, then hueProbeBridge) one host per step. Host-tested in test/host.
+// connect to 443, then a bounded HTTPS GET /api/config) one host per step. Host-tested in
+// test/host.
 //
 // Addresses are IPv4 in host order, first octet in the high byte (192.168.1.2 = 0xC0A80102).
 // The hosts are those of the board's own network, at most a /24's 254: a mask wider than /24
 // (or not a valid mask) scans the /24 that holds the board's IP. The board's own IP, the network
 // and the broadcast address are skipped; a /31 or /32 has no hosts to scan.
+//
+// Only a real Hue Bridge counts (hueBridgeConfigValid), and when a Bridge id is stored only that
+// Bridge: the scan never pairs with another host or another Bridge.
 
 static const uint32_t kHueScanWidestMask = 0xFFFFFF00u;
 
 struct HueScan {
-  uint32_t self;
+  uint32_t self;   // board IP and mask the scan started with (network-change check)
+  uint32_t mask;
   uint32_t first;  // first host; first > last when there is nothing to scan
   uint32_t last;
   uint32_t next;   // cursor: next host to hand out
   bool done;
-  // Chosen Bridge: the first whose id matches the stored one, else the first found.
-  uint32_t pickIp;
-  bool pickMatches;
-  char pickId[40];
+  uint32_t pickIp;  // the accepted Bridge, 0 until one is found
+  char pickId[17];
 };
 
 inline uint32_t hueIp4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
@@ -48,6 +53,7 @@ inline bool hueMaskValid(uint32_t mask) {
 inline bool hueScanBegin(HueScan &s, uint32_t self, uint32_t mask) {
   memset(&s, 0, sizeof(s));
   s.self = self;
+  s.mask = mask;
   s.first = 1;
   s.last = 0;
   s.done = true;
@@ -87,21 +93,202 @@ inline bool hueScanNext(HueScan &s, uint32_t *ip) {
   return false;
 }
 
-// A Bridge answered at ip with this bridgeid. Returns true when the scan can stop: no stored id,
-// or it equals the stored one (case-insensitive). Another Bridge is kept as the fallback (the
-// first one found) while the scan looks on for the stored one.
+// Wi-Fi dropped, or the board's IP or mask is not the one the scan started with: the hosts (and
+// any host that accepted 443) belong to the old network, so the scan is abandoned.
+inline bool hueScanNetChanged(const HueScan &s, bool connected, uint32_t self, uint32_t mask) {
+  return !connected || self != s.self || mask != s.mask;
+}
+
+// Time budget: a step that may take up to costMs starts only if it still ends inside budgetMs.
+inline bool hueScanFits(uint32_t elapsedMs, uint32_t budgetMs, uint32_t costMs) {
+  return elapsedMs <= budgetMs && budgetMs - elapsedMs >= costMs;
+}
+
+inline bool hueIsHex(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// The unauthenticated GET /api/config of a Hue Bridge: "bridgeid" is 16 hex characters, the
+// Bridge's MAC with FFFE in the middle ("mac" c4:29:96:ca:67:03 -> C42996FFFECA6703), and
+// "modelid" is BSBnnn (BSB002 square Bridge, BSB003 Bridge Pro). The id goes to idOut (17 bytes).
+inline bool hueBridgeConfigValid(const char *body, char *idOut) {
+  char id[24];
+  char model[24];
+  char mac[24];
+  if (!body || !jsonGetString(body, "bridgeid", id, sizeof(id)) || strlen(id) != 16) {
+    return false;
+  }
+  for (int i = 0; i < 16; i++) {
+    if (!hueIsHex(id[i])) {
+      return false;
+    }
+  }
+  if (!jsonGetString(body, "modelid", model, sizeof(model)) || strncmp(model, "BSB", 3) != 0 ||
+      strlen(model) < 4) {
+    return false;
+  }
+  if (!jsonGetString(body, "mac", mac, sizeof(mac)) || strlen(mac) != 17) {
+    return false;
+  }
+  char hex[12];
+  int k = 0;
+  for (int i = 0; i < 17; i++) {
+    if (i % 3 == 2) {
+      if (mac[i] != ':') {
+        return false;
+      }
+      continue;
+    }
+    if (!hueIsHex(mac[i])) {
+      return false;
+    }
+    hex[k++] = mac[i];
+  }
+  char want[17];
+  memcpy(want, hex, 6);
+  memcpy(want + 6, "fffe", 4);
+  memcpy(want + 10, hex + 6, 6);
+  want[16] = '\0';
+  if (strncasecmp(want, id, 16) != 0) {
+    return false;
+  }
+  memcpy(idOut, id, 17);
+  return true;
+}
+
+// A valid Bridge was found at ip. Accepted (true) when no id is stored or it is the stored one
+// (case-insensitive); a different Bridge is never taken from the scan.
 inline bool hueScanOffer(HueScan &s, uint32_t ip, const char *id, const char *storedId) {
   if (!id || !id[0] || ip == 0) {
     return false;
   }
-  const bool matches = !storedId || !storedId[0] || strcasecmp(id, storedId) == 0;
-  if (matches || s.pickIp == 0) {
-    s.pickIp = ip;
-    s.pickMatches = matches;
-    strncpy(s.pickId, id, sizeof(s.pickId) - 1);
-    s.pickId[sizeof(s.pickId) - 1] = '\0';
+  if (storedId && storedId[0] && strcasecmp(id, storedId) != 0) {
+    return false;
   }
-  return matches;
+  s.pickIp = ip;
+  strncpy(s.pickId, id, sizeof(s.pickId) - 1);
+  s.pickId[sizeof(s.pickId) - 1] = '\0';
+  return true;
 }
 
 inline bool hueScanHasPick(const HueScan &s) { return s.pickIp != 0; }
+
+// ---------------------------------------------------------------------------------------------
+// Raw HTTP/1.x response of the scan probe, read into a fixed buffer (no HTTPClient: its body
+// reads have no overall deadline and no size cap).
+
+// Case-insensitive search for needle in [p, end).
+inline const char *hueFindNoCase(const char *p, const char *end, const char *needle) {
+  const size_t n = strlen(needle);
+  for (; p && (size_t)(end - p) >= n; p++) {
+    if (strncasecmp(p, needle, n) == 0) {
+      return p;
+    }
+  }
+  return nullptr;
+}
+
+// Offset of the body (after the blank line), or -1 while the headers are incomplete.
+inline long hueHttpBodyOffset(const char *buf, size_t len) {
+  for (size_t i = 0; i + 3 < len; i++) {
+    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+      return (long)(i + 4);
+    }
+  }
+  return -1;
+}
+
+// Value of a header in the header block [buf, buf + bodyOff), or -1. Only Content-Length.
+inline long hueHttpContentLength(const char *buf, long bodyOff) {
+  const char *end = buf + bodyOff;
+  const char *h = hueFindNoCase(buf, end, "\r\ncontent-length:");
+  if (!h) {
+    return -1;
+  }
+  h += 17;
+  while (h < end && *h == ' ') {
+    h++;
+  }
+  if (h >= end || *h < '0' || *h > '9') {
+    return -1;
+  }
+  return strtol(h, nullptr, 10);
+}
+
+inline bool hueHttpChunked(const char *buf, long bodyOff) {
+  const char *end = buf + bodyOff;
+  const char *h = hueFindNoCase(buf, end, "\r\ntransfer-encoding:");
+  if (!h) {
+    return false;
+  }
+  const char *eol = hueFindNoCase(h + 2, end, "\r\n");
+  return hueFindNoCase(h, eol ? eol : end, "chunked") != nullptr;
+}
+
+// True once the whole response is in the buffer, so the probe can stop before the peer closes.
+inline bool hueHttpComplete(const char *buf, size_t len) {
+  const long off = hueHttpBodyOffset(buf, len);
+  if (off < 0) {
+    return false;
+  }
+  if (hueHttpChunked(buf, off)) {
+    return len >= (size_t)off + 5 && memcmp(buf + len - 5, "0\r\n\r\n", 5) == 0;
+  }
+  const long cl = hueHttpContentLength(buf, off);
+  return cl >= 0 && len >= (size_t)off + (size_t)cl;
+}
+
+// Parse a response in buf (len bytes, buf[len] writable). Returns the status code, or -1 if it
+// is not an HTTP/1.x response with complete headers. *body points at the NUL-terminated body,
+// decoded in place when chunked (a cut-off last chunk keeps what arrived).
+inline int hueHttpParse(char *buf, size_t len, char **body) {
+  buf[len] = '\0';
+  *body = buf + len;
+  if (len < 12 || strncmp(buf, "HTTP/1.", 7) != 0 || buf[8] != ' ') {
+    return -1;
+  }
+  for (int i = 9; i < 12; i++) {
+    if (buf[i] < '0' || buf[i] > '9') {
+      return -1;
+    }
+  }
+  const int code = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
+  const long off = hueHttpBodyOffset(buf, len);
+  if (off < 0) {
+    return -1;
+  }
+  char *const start = buf + off;
+  char *const end = buf + len;
+  *body = start;
+  if (!hueHttpChunked(buf, off)) {
+    return code;
+  }
+  char *p = start;
+  char *d = start;
+  while (p < end) {
+    char *sizeEnd = nullptr;
+    const unsigned long n = strtoul(p, &sizeEnd, 16);
+    if (sizeEnd == p) {
+      break;
+    }
+    char *line = strstr(sizeEnd, "\r\n");  // skips chunk extensions
+    if (!line) {
+      break;
+    }
+    p = line + 2;
+    if (n == 0) {
+      break;
+    }
+    const size_t avail = (size_t)(end - p);
+    const size_t take = n < avail ? (size_t)n : avail;
+    memmove(d, p, take);
+    d += take;
+    p += take;
+    if (take < n || (size_t)(end - p) < 2) {
+      break;
+    }
+    p += 2;  // CRLF after the chunk data
+  }
+  *d = '\0';
+  return code;
+}
