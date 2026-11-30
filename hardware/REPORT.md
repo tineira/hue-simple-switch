@@ -54,7 +54,7 @@ Unconnected **0**. Clearance 0, creepage 0, shorts 0, edge 0, keepout 0. Others:
 
 `kicad-cli` exits 0 with violations, and a `.kicad_dru` it cannot parse is dropped silently. So `build.py` and `panel.py` now stop on any clearance, creepage, edge, hole, keepout, short or crossing error and on anything unconnected, and each runs `proof.py`, which stops the build if a rule does not fire.
 
-Rule proof on scratch copies, deleted after: GND tracks about 3 mm from mains on each layer, and mains tracks at the left edge and at a mouse bite. Hits on the board: clearance 2, creepage 2, edge 1, keepout 2. On the panel, all three boards: clearance 9, creepage 6, edge 6, keepout 6, holes 6. Do not narrow these rules to pads or exclude `MAINS_AREA`: two reviews proposed that on 2026-11-01, and on scratch copies each stopped catching the GND tracks. No schematic, so no parity check.
+Rule proof on scratch copies, deleted after: GND tracks about 3 mm from mains on each layer, and mains tracks at the left edge and at a mouse bite. Hits on the board: clearance 2, creepage 2, edge 1, keepout 2. On the panel, all three boards: clearance 9, creepage 6, edge 6, keepout 6, holes 6. Do not narrow these rules to pads or exclude `MAINS_AREA`: two reviews proposed that on 2026-11-01, and on scratch copies each stopped catching the GND tracks. The schematic (`schematic.py`) is checked against the board part by part and pad by pad each time `build.py` runs (not `panel.py`).
 
 ## Moving J2 toward the slot
 Not possible beyond 0.13 mm. Its tab is 6.13 from F1 and 6.15 from RV1, and RV1 cannot move left.
@@ -95,4 +95,4 @@ Not possible beyond 0.13 mm. Its tab is 6.13 from F1 and 6.15 from RV1, and RV1 
 - **F1 and surges:** Littelfuse says the 0.5 A part opens in the GR-1089 100 A surge tests. A strong surge can leave the switch dead, and F1 is soldered.
 
 ## Not verified
-No insulation test, one assembled board, not opened in the KiCad window, no schematic. Socket pads match Hanxia's drawing of the 1x6 part (1.02 x 3.0, 6.0 overall, type B stagger); the 1x2 part has no drawing here, and its pads are 3.17 long in LCSC's footprint, 3.0 here. Panel tab strength is not tested, and the mouse bites of the upper left tab sit 1.0 from RV1's N pad, which meets the edge rule with nothing to spare.
+No insulation test, one assembled board, not opened in the KiCad window. The schematic was written after the board, from the same parts and nets, and only proves the two agree. Socket pads match Hanxia's drawing of the 1x6 part (1.02 x 3.0, 6.0 overall, type B stagger); the 1x2 part has no drawing here, and its pads are 3.17 long in LCSC's footprint, 3.0 here. Panel tab strength is not tested, and the mouse bites of the upper left tab sit 1.0 from RV1's N pad, which meets the edge rule with nothing to spare.

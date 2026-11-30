@@ -73,9 +73,13 @@ Gerbers, the closest pair is 6.13 mm (J2's mounting tab to F1). Mains copper is
 only 1.0 mm from the board edge and from the slot. The method and
 every figure are in [REPORT.md](REPORT.md#isolation-measured-two-ways).
 
-There is **no schematic**: `build.py` writes the board and its nets directly.
-The parts, values and nets are in [`build.py`](build.py) and the
-BOM in [`panel/`](panel/).
+Schematic: [`hue-simple-switch-mains-schematic.pdf`](hue-simple-switch-mains-schematic.pdf)
+(KiCad: `hue-simple-switch-mains.kicad_sch`). `build.py` writes the board and its
+nets directly; [`schematic.py`](schematic.py) states the same circuit as a
+schematic and checks, part by part and pad by pad, that it matches the board.
+It is a second statement of the same parts list, written after the board: it
+proves the two agree, not that the circuit is right against the datasheets.
+The BOM is in [`panel/`](panel/).
 
 The console's build guide has a short "can I use it?" check, a before-and-after
 wiring drawing and the installation order to show your electrician:
@@ -314,7 +318,15 @@ The board, panel and order files are generated. With KiCad 10's own Python:
 ```
 
 `build.py` writes the footprints, the board and its copper, runs DRC, exports
-the STEP model, renders `renders/` and runs `measure.py`. `panel.py` builds the 3-board
+the STEP model, renders `renders/` and runs `measure.py`, then `schematic.py`.
+`schematic.py` writes `hue-simple-switch-mains.kicad_sch` and its PDF, runs ERC,
+and compares the schematic's netlist with the board, or it stops: every part with
+pads must be in both, with the same reference, value and footprint, the same set of
+pin and pad numbers, and the same net on every pad. Repeated references and pad
+numbers stop it too (J2's two mounting tabs share `MP`, and its `MP` is marked
+not connected). The mechanical footprints with no pads (XM1, the XIAO model, and
+BOX1, the box outline) are not in the schematic. It also checks the pin names of
+PS1 and D1 in KiCad's library, and it can run on its own against the current board. `panel.py` builds the 3-board
 panel and its JLCPCB files in `panel/`. Both stop on any clearance,
 creepage, edge, hole, keepout, short or unconnected error, and both run
 `proof.py`, which breaks each mains rule on a scratch copy and stops the build
