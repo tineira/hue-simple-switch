@@ -1,6 +1,6 @@
 // Host tests for the JSON helpers (json_util.h), the config-poll parsers (recipes.h), the
 // update offer (ota_offer.h), the toggle switch's event rules (channel_input.h) and the Hue job
-// queue rules (hue_jobs.h).
+// queue rules (hue_jobs.h) and the Bridge subnet scan rules (hue_scan.h).
 // Plain C++ against the stubs in test/host/stubs; no board. Run with test/host/run.sh.
 
 #define LOG(...) ((void)0)
@@ -12,6 +12,7 @@
 #include "ota_offer.h"
 #include "channel_input.h"
 #include "hue_jobs.h"
+#include "hue_scan.h"
 
 #include <algorithm>
 #include <string>
@@ -845,6 +846,138 @@ static void testQueueToggleModeInOrder() {
   CHECK(q.n == 1 && q.e[0].event == HJ_OFF && q.e[0].flags == 0);
 }
 
+// ---------------------------------------------------------------------------------------------
+// hue_scan.h: Bridge subnet scan
+
+static std::vector<uint32_t> scanAll(HueScan &s) {
+  std::vector<uint32_t> out;
+  uint32_t ip = 0;
+  while (hueScanNext(s, &ip)) {
+    out.push_back(ip);
+    if (out.size() > 300) {
+      break;  // a runaway cursor fails the size checks instead of hanging
+    }
+  }
+  return out;
+}
+
+static std::string ipStr(uint32_t ip) {
+  char buf[16];
+  hueIp4Format(ip, buf);
+  return buf;
+}
+
+static void testScanSlash24() {
+  // TIN-1232: board 192.168.100.44, Bridge Pro at 192.168.100.12.
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0)));
+  const std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 253);  // 254 hosts minus the board itself
+  CHECK_STR(ipStr(hosts.front()), "192.168.100.1");
+  CHECK_STR(ipStr(hosts.back()), "192.168.100.254");
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 44)) == hosts.end());
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 0)) == hosts.end());
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 255)) == hosts.end());
+  CHECK(std::is_sorted(hosts.begin(), hosts.end()));
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 12)) - hosts.begin() == 11);
+  uint32_t ip = 0;
+  CHECK(!hueScanNext(s, &ip));  // stays done
+}
+
+static void testScanWideMaskCappedToOwn24() {
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(10, 0, 7, 9), hueIp4(255, 255, 0, 0)));
+  const std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 253);
+  CHECK_STR(ipStr(hosts.front()), "10.0.7.1");
+  CHECK_STR(ipStr(hosts.back()), "10.0.7.254");
+  // A /8 and a /0-like or broken mask fall back to the board's /24 too.
+  CHECK(hueScanBegin(s, hueIp4(10, 1, 2, 3), hueIp4(255, 0, 0, 0)));
+  CHECK(scanAll(s).size() == 253);
+  CHECK(hueScanBegin(s, hueIp4(10, 1, 2, 3), 0));
+  CHECK(scanAll(s).size() == 253);
+  CHECK(hueScanBegin(s, hueIp4(10, 1, 2, 3), hueIp4(255, 0, 255, 0)));  // not contiguous
+  CHECK(scanAll(s).size() == 253);
+}
+
+static void testScanNarrowMasks() {
+  HueScan s;
+  // /25, upper half: .129 to .254, board .200 skipped.
+  CHECK(hueScanBegin(s, hueIp4(192, 168, 1, 200), hueIp4(255, 255, 255, 128)));
+  std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 125);
+  CHECK_STR(ipStr(hosts.front()), "192.168.1.129");
+  CHECK_STR(ipStr(hosts.back()), "192.168.1.254");
+  // /30: two hosts, one is the board.
+  CHECK(hueScanBegin(s, hueIp4(172, 16, 0, 1), hueIp4(255, 255, 255, 252)));
+  hosts = scanAll(s);
+  CHECK(hosts.size() == 1);
+  CHECK_STR(ipStr(hosts[0]), "172.16.0.2");
+  // Board on the last host: the cursor still ends.
+  CHECK(hueScanBegin(s, hueIp4(172, 16, 0, 2), hueIp4(255, 255, 255, 252)));
+  hosts = scanAll(s);
+  CHECK(hosts.size() == 1);
+  CHECK_STR(ipStr(hosts[0]), "172.16.0.1");
+  // /31, /32 and no IP yet: nothing to scan.
+  CHECK(!hueScanBegin(s, hueIp4(172, 16, 0, 1), hueIp4(255, 255, 255, 254)));
+  CHECK(scanAll(s).empty());
+  CHECK(!hueScanBegin(s, hueIp4(172, 16, 0, 1), 0xFFFFFFFFu));
+  CHECK(scanAll(s).empty());
+  CHECK(!hueScanBegin(s, 0, hueIp4(255, 255, 255, 0)));
+  CHECK(scanAll(s).empty());
+}
+
+static void testScanTopOfAddressSpace() {
+  // The last /24 of the space: the cursor must not wrap past 255.255.255.254.
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(255, 255, 255, 1), hueIp4(255, 255, 255, 0)));
+  const std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 253);
+  CHECK_STR(ipStr(hosts.back()), "255.255.255.254");
+}
+
+static void testScanPickPrefersStoredId() {
+  HueScan s;
+  hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
+  CHECK(!hueScanHasPick(s));
+
+  // No stored id: the first Bridge wins.
+  CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 12), "C42996FFFE0A1B2C", ""));
+  CHECK(hueScanHasPick(s) && s.pickIp == hueIp4(192, 168, 100, 12));
+  CHECK_STR(s.pickId, "C42996FFFE0A1B2C");
+
+  // Stored id set: another Bridge is only the fallback, the scan goes on.
+  hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
+  CHECK(!hueScanOffer(s, hueIp4(192, 168, 100, 5), "001788FFFE000001", "c42996fffe0a1b2c"));
+  CHECK(hueScanHasPick(s) && s.pickIp == hueIp4(192, 168, 100, 5) && !s.pickMatches);
+  CHECK(!hueScanOffer(s, hueIp4(192, 168, 100, 7), "001788FFFE000002", "c42996fffe0a1b2c"));
+  CHECK(s.pickIp == hueIp4(192, 168, 100, 5));  // the first fallback is kept
+  // The stored one (any case) stops the scan and replaces the fallback.
+  CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 12), "C42996FFFE0A1B2C", "c42996fffe0a1b2c"));
+  CHECK(s.pickIp == hueIp4(192, 168, 100, 12) && s.pickMatches);
+  CHECK_STR(s.pickId, "C42996FFFE0A1B2C");
+
+  // An empty id is not a Bridge; a null stored id means none stored.
+  hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
+  CHECK(!hueScanOffer(s, hueIp4(192, 168, 100, 9), "", nullptr));
+  CHECK(!hueScanOffer(s, hueIp4(192, 168, 100, 9), nullptr, nullptr));
+  CHECK(!hueScanHasPick(s));
+  CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 9), "ABC", nullptr));
+
+  // An overlong id is cut to the buffer, still terminated.
+  hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
+  const std::string longId(60, 'A');
+  CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 9), longId.c_str(), ""));
+  CHECK(strlen(s.pickId) == sizeof(s.pickId) - 1);
+}
+
+static void testIp4Format() {
+  CHECK_STR(ipStr(hueIp4(0, 0, 0, 0)), "0.0.0.0");
+  CHECK_STR(ipStr(hueIp4(255, 255, 255, 255)), "255.255.255.255");
+  CHECK_STR(ipStr(hueIp4(192, 168, 100, 12)), "192.168.100.12");
+  CHECK(hueIp4(192, 168, 1, 2) == 0xC0A80102u);
+}
+
 int main() {
   testGetString();
   testGetInt();
@@ -875,6 +1008,12 @@ int main() {
   testOtaOfferBadSha();
   testOtaOfferUrl();
   testOtaOfferSizeLimits();
+  testScanSlash24();
+  testScanWideMaskCappedToOwn24();
+  testScanNarrowMasks();
+  testScanTopOfAddressSpace();
+  testScanPickPrefersStoredId();
+  testIp4Format();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;
