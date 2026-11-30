@@ -110,7 +110,7 @@ inline bool hueIsHex(char c) {
 
 // The unauthenticated GET /api/config of a Hue Bridge: "bridgeid" is 16 hex characters, the
 // Bridge's MAC with FFFE in the middle ("mac" c4:29:96:ca:67:03 -> C42996FFFECA6703), and
-// "modelid" is BSBnnn (BSB002 square Bridge, BSB003 Bridge Pro). The id goes to idOut (17 bytes).
+// "modelid" is BSB and digits only (BSB002 square Bridge, BSB003 Bridge Pro). The id goes to idOut (17 bytes).
 inline bool hueBridgeConfigValid(const char *body, char *idOut) {
   char id[24];
   char model[24];
@@ -124,8 +124,13 @@ inline bool hueBridgeConfigValid(const char *body, char *idOut) {
     }
   }
   if (!jsonGetString(body, "modelid", model, sizeof(model)) || strncmp(model, "BSB", 3) != 0 ||
-      strlen(model) < 4) {
+      !model[3]) {
     return false;
+  }
+  for (const char *m = model + 3; *m; m++) {
+    if (*m < '0' || *m > '9') {
+      return false;
+    }
   }
   if (!jsonGetString(body, "mac", mac, sizeof(mac)) || strlen(mac) != 17) {
     return false;
@@ -157,7 +162,8 @@ inline bool hueBridgeConfigValid(const char *body, char *idOut) {
 }
 
 // A valid Bridge was found at ip. Accepted (true) when no id is stored or it is the stored one
-// (case-insensitive); a different Bridge is never taken from the scan.
+// (case-insensitive); a different Bridge is never taken from the scan. So a replaced Bridge is
+// not found by the scan until HUECLR has cleared the stored id (mDNS and meethue still find it).
 inline bool hueScanOffer(HueScan &s, uint32_t ip, const char *id, const char *storedId) {
   if (!id || !id[0] || ip == 0) {
     return false;

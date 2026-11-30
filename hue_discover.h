@@ -29,9 +29,13 @@ inline bool hueWorkerIdle();
 
 // Re-pair and the console task never run TLS at the same time (one TLS session on the C6).
 // The console task enters a sync only while no re-pair is active (consoleSyncEnter); a re-pair
-// step waits while a console sync (and its OTA download) is still running, and while a Hue job
-// is still on the wire. Both flags change under gHueTlsMux, so the check and the claim are one
-// step for each side.
+// step waits while a console sync is still running, and while a Hue job is still on the wire.
+// Both flags change under gHueTlsMux, so the check and the claim are one step for each side.
+// The wait is short: once gHueRepairActive is set, a running sync stops at its next step
+// (consoleDoSync, hueStreamResource) and an OTA download aborts at its next read (otaDownload);
+// the Hue worker takes no new jobs (hueJobPost) and the queued ones run with the cleared key,
+// which makes no call. What is left is the one call already on the wire: at most a Clip stream
+// (20 s timeout), a console request (15 s) or a Bridge PUT (8 s).
 inline portMUX_TYPE gHueTlsMux = portMUX_INITIALIZER_UNLOCKED;
 inline volatile bool gHueRepairActive = false;   // loop: HUEPAIR / BOOT-hold session running
 inline volatile bool gConsoleSyncActive = false;  // console task: inside consoleDoSync

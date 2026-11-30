@@ -984,6 +984,12 @@ static void testBridgeConfigValid() {
       "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"RT-AX88U\"}", id));
   CHECK(!hueBridgeConfigValid(
       "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB00X\"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003 \"}", id));
+  CHECK(!hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB-003\"}", id));
   // MAC that does not give the bridgeid.
   CHECK(!hueBridgeConfigValid(
       "{\"mac\":\"c4:29:96:ca:67:04\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
@@ -1046,6 +1052,18 @@ static void testHttpParse() {
   raw = std::string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") + hex1 + "\r\n" +
         c1.substr(0, 40);
   CHECK_STR(httpBody(raw, &code), c1.substr(0, 40));
+
+  // A huge chunk size keeps only what is in the buffer; a garbage size line ends the body.
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFFFFFFFF\r\n{\"a\":1}";
+  CHECK_STR(httpBody(raw, &code), "{\"a\":1}");
+  CHECK(code == 200);
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n{\"a\":1}\r\n0\r\n\r\n";
+  CHECK_STR(httpBody(raw, &code), "");
+  CHECK(code == 200);
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\nzz\r\nrest";
+  CHECK_STR(httpBody(raw, &code), "{\"a\":1}");
+  raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5";  // size line not finished
+  CHECK_STR(httpBody(raw, &code), "");
 
   // Other statuses, no Content-Length (read until close), and junk.
   raw = "HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n";
