@@ -239,7 +239,10 @@ inline bool hueFindBridge() {
 // probe never takes longer than that. A connect or a probe starts only if it still ends inside
 // kHueScanBudgetMs (hueScanFits), so the scan always ends within the budget:
 // 253 x 75 ms = 19 s of connects for a /24 leaves 21 s, three full worst-case probes
-// (3 x 6.5 s) and the Bridge's own (about 1-2 s).
+// (3 x 6.5 s) and the Bridge's own (about 1-2 s). The first host connect can still miss the
+// 75 ms (a Bridge Pro did, on the first re-pair after a restart), so a first pass that finds no
+// Bridge is followed by a second (hueScanSecondPass) in what is left of the same budget, without
+// the hosts that already answered HTTP. A Bridge high in the range may not be reached by then.
 static const int32_t kHueScanConnectMs = 75;
 static const unsigned long kHueScanBudgetMs = 40000;
 static const uint16_t kHueBridgePort = 443;
@@ -504,9 +507,11 @@ inline bool hueScanPortOpen(uint32_t ip) {
 
 // GET https://<ip>/api/config with every part bounded (see the timing note above), the response
 // read into gHueProbeBuf and capped there, the connection closed after it (Connection: close).
-// True only for a Hue Bridge (hueBridgeConfigValid); its id goes to id (17 bytes).
+// True only for a Hue Bridge (hueBridgeConfigValid); its id goes to id (17 bytes). *httpCode is
+// the HTTP status the host answered, or -1 when it gave no HTTP response.
 // No usbPoll inside: a probe blocks the loop for at most kHueProbeMaxMs.
-inline bool hueScanProbe(uint32_t ip, char *id) {
+inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode) {
+  *httpCode = -1;
   const unsigned long start = millis();
   char host[16];
   hueIp4Format(ip, host);
@@ -550,6 +555,7 @@ inline bool hueScanProbe(uint32_t ip, char *id) {
   client.stop();
   char *body = nullptr;
   const int code = hueHttpParse(gHueProbeBuf, n, &body);
+  *httpCode = code;
   const bool ok = code == HTTP_CODE_OK && hueBridgeConfigValid(body, id);
   LOG("  scan %s HTTP %d%s (%lu ms)\n", host, code, ok ? " Bridge" : "",
       (unsigned long)(millis() - start));
@@ -608,7 +614,11 @@ inline void huePairScanStep() {
       return;
     }
     char id[17];
-    const bool bridge = hueScanProbe(ip, id);
+    int httpCode = -1;
+    const bool bridge = hueScanProbe(ip, id, &httpCode);
+    if (httpCode > 0) {
+      hueScanMarkAnswered(gHueScan, ip);
+    }
     if (gHuePairCancel) {
       gHuePairStep = HUE_PAIR_IDLE;
       gHuePairing = false;
@@ -634,8 +644,11 @@ inline void huePairScanStep() {
     return;
   }
   if (!hueScanNext(gHueScan, &ip)) {
-    huePairScanGiveUp("no Bridge");
-    return;
+    if (!hueScanSecondPass(gHueScan) || !hueScanNext(gHueScan, &ip)) {
+      huePairScanGiveUp("no Bridge");
+      return;
+    }
+    LOG("Subnet scan: second pass (%lu ms)\n", (unsigned long)elapsed);
   }
   if (hueScanPortOpen(ip)) {
     gHueScanOpenIp = ip;

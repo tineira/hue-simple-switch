@@ -17,8 +17,12 @@
 // (or not a valid mask) scans the /24 that holds the board's IP. The board's own IP, the network
 // and the broadcast address are skipped; a /31 or /32 has no hosts to scan.
 //
-// Only a real Hue Bridge counts (hueBridgeConfigValid), and when a Bridge id is stored only that
+// Only a Hue Bridge counts (hueBridgeConfigValid), and when a Bridge id is stored only that
 // Bridge: the scan never pairs with another host or another Bridge.
+//
+// When the first pass finds no Bridge, a second pass (hueScanSecondPass) tries the hosts again,
+// except those that already answered HTTP: a host can miss the first pass's short connect (a real
+// Bridge Pro did, on the first re-pair after a restart). The caller's time budget ends either pass.
 
 static const uint32_t kHueScanWidestMask = 0xFFFFFF00u;
 
@@ -29,6 +33,8 @@ struct HueScan {
   uint32_t last;
   uint32_t next;   // cursor: next host to hand out
   bool done;
+  uint8_t pass;          // 1, or 2 after hueScanSecondPass
+  uint8_t answered[32];  // bit (ip - first): the host answered HTTP, so pass 2 skips it
   uint32_t pickIp;  // the accepted Bridge, 0 until one is found
   char pickId[17];
 };
@@ -72,7 +78,25 @@ inline bool hueScanBegin(HueScan &s, uint32_t self, uint32_t mask) {
   s.last = bcast - 1;
   s.next = s.first;
   s.done = false;
+  s.pass = 1;
   return true;
+}
+
+// The host answered an HTTP request (a Bridge or not): pass 2 does not try it again.
+inline void hueScanMarkAnswered(HueScan &s, uint32_t ip) {
+  if (s.first > s.last || ip < s.first || ip > s.last) {
+    return;
+  }
+  const uint32_t i = ip - s.first;  // < 254: the range is at most a /24
+  s.answered[i >> 3] |= (uint8_t)(1u << (i & 7));
+}
+
+inline bool hueScanAnswered(const HueScan &s, uint32_t ip) {
+  if (s.first > s.last || ip < s.first || ip > s.last) {
+    return false;
+  }
+  const uint32_t i = ip - s.first;
+  return (s.answered[i >> 3] & (1u << (i & 7))) != 0;
 }
 
 // Next host to try, in address order. False once every host was handed out.
@@ -84,13 +108,25 @@ inline bool hueScanNext(HueScan &s, uint32_t *ip) {
     } else {
       s.next = c + 1;
     }
-    if (c == s.self) {
+    if (c == s.self || (s.pass > 1 && hueScanAnswered(s, c))) {
       continue;
     }
     *ip = c;
     return true;
   }
   return false;
+}
+
+// Once the first pass ran out: start the second one at the first host. False when the second
+// pass already ran or there is nothing to scan.
+inline bool hueScanSecondPass(HueScan &s) {
+  if (s.pass != 1 || s.first > s.last) {
+    return false;
+  }
+  s.pass = 2;
+  s.next = s.first;
+  s.done = false;
+  return true;
 }
 
 // Wi-Fi dropped, or the board's IP or mask is not the one the scan started with: the hosts (and
@@ -108,13 +144,14 @@ inline bool hueIsHex(char c) {
   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-// The unauthenticated GET /api/config of a Hue Bridge: "bridgeid" is 16 hex characters, the
-// Bridge's MAC with FFFE in the middle ("mac" c4:29:96:ca:67:03 -> C42996FFFECA6703), and
-// "modelid" is BSB and digits only (BSB002 square Bridge, BSB003 Bridge Pro). The id goes to idOut (17 bytes).
+// The unauthenticated GET /api/config of a Hue Bridge: "bridgeid" is 16 hex characters and
+// "modelid" is BSB and digits only (BSB002 square Bridge, BSB003 Bridge Pro). The id goes to
+// idOut (17 bytes). "mac" is not checked: a Bridge Pro reports a "mac" that is not the one in its
+// bridgeid (TIN-1232). These fields only tell a Bridge from other HTTPS hosts; they prove nothing
+// against a host that imitates one.
 inline bool hueBridgeConfigValid(const char *body, char *idOut) {
   char id[24];
   char model[24];
-  char mac[24];
   if (!body || !jsonGetString(body, "bridgeid", id, sizeof(id)) || strlen(id) != 16) {
     return false;
   }
@@ -131,31 +168,6 @@ inline bool hueBridgeConfigValid(const char *body, char *idOut) {
     if (*m < '0' || *m > '9') {
       return false;
     }
-  }
-  if (!jsonGetString(body, "mac", mac, sizeof(mac)) || strlen(mac) != 17) {
-    return false;
-  }
-  char hex[12];
-  int k = 0;
-  for (int i = 0; i < 17; i++) {
-    if (i % 3 == 2) {
-      if (mac[i] != ':') {
-        return false;
-      }
-      continue;
-    }
-    if (!hueIsHex(mac[i])) {
-      return false;
-    }
-    hex[k++] = mac[i];
-  }
-  char want[17];
-  memcpy(want, hex, 6);
-  memcpy(want + 6, "fffe", 4);
-  memcpy(want + 10, hex + 6, 6);
-  want[16] = '\0';
-  if (strncasecmp(want, id, 16) != 0) {
-    return false;
   }
   memcpy(idOut, id, 17);
   return true;
