@@ -936,6 +936,62 @@ static void testScanTopOfAddressSpace() {
   CHECK_STR(ipStr(hosts.back()), "255.255.255.254");
 }
 
+static void testScanSecondPass() {
+  // TIN-1232 board test: .4 and .7 answered HTTP on the first pass, the Bridge (.12) missed it.
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(192, 168, 100, 253), hueIp4(255, 255, 255, 0)));
+  CHECK(s.pass == 1);
+  hueScanMarkAnswered(s, hueIp4(192, 168, 100, 4));
+  hueScanMarkAnswered(s, hueIp4(192, 168, 100, 7));
+  CHECK(hueScanAnswered(s, hueIp4(192, 168, 100, 4)));
+  CHECK(!hueScanAnswered(s, hueIp4(192, 168, 100, 12)));
+  // The first pass still hands out every host, answered or not.
+  std::vector<uint32_t> hosts = scanAll(s);
+  CHECK(hosts.size() == 253);
+  // The second pass skips the board and the hosts that answered, and starts at the bottom.
+  CHECK(hueScanSecondPass(s));
+  CHECK(s.pass == 2);
+  hosts = scanAll(s);
+  CHECK(hosts.size() == 251);
+  CHECK_STR(ipStr(hosts.front()), "192.168.100.1");
+  CHECK_STR(ipStr(hosts.back()), "192.168.100.254");
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 4)) == hosts.end());
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 7)) == hosts.end());
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 253)) == hosts.end());
+  CHECK(std::find(hosts.begin(), hosts.end(), hueIp4(192, 168, 100, 12)) - hosts.begin() == 9);
+  // Only one second pass; the cursor stays done.
+  CHECK(!hueScanSecondPass(s));
+  uint32_t ip = 0;
+  CHECK(!hueScanNext(s, &ip));
+
+  // Addresses outside the range are ignored; the first and last host have their own bits.
+  CHECK(hueScanBegin(s, hueIp4(192, 168, 100, 253), hueIp4(255, 255, 255, 0)));
+  hueScanMarkAnswered(s, hueIp4(192, 168, 100, 0));
+  hueScanMarkAnswered(s, hueIp4(192, 168, 100, 255));
+  hueScanMarkAnswered(s, hueIp4(10, 0, 0, 1));
+  hueScanMarkAnswered(s, hueIp4(192, 168, 100, 1));
+  hueScanMarkAnswered(s, hueIp4(192, 168, 100, 254));
+  CHECK(!hueScanAnswered(s, hueIp4(192, 168, 100, 0)));
+  CHECK(!hueScanAnswered(s, hueIp4(192, 168, 100, 255)));
+  CHECK(!hueScanAnswered(s, hueIp4(10, 0, 0, 1)));
+  scanAll(s);
+  CHECK(hueScanSecondPass(s));
+  hosts = scanAll(s);
+  CHECK(hosts.size() == 251);  // 253 minus .1 and .254 (the board, .253, is never handed out)
+  CHECK_STR(ipStr(hosts.front()), "192.168.100.2");
+  CHECK_STR(ipStr(hosts.back()), "192.168.100.252");
+
+  // A second pass can start before the first one ran out (the firmware never does), and a
+  // scan with nothing to scan has no second pass.
+  CHECK(hueScanBegin(s, hueIp4(172, 16, 0, 1), hueIp4(255, 255, 255, 252)));
+  CHECK(hueScanSecondPass(s));
+  hosts = scanAll(s);
+  CHECK(hosts.size() == 1 && hosts[0] == hueIp4(172, 16, 0, 2));
+  CHECK(!hueScanBegin(s, hueIp4(172, 16, 0, 1), 0xFFFFFFFFu));
+  CHECK(!hueScanSecondPass(s));
+  CHECK(scanAll(s).empty());
+}
+
 static void testScanOnlyStoredBridge() {
   HueScan s;
   hueScanBegin(s, hueIp4(192, 168, 100, 44), hueIp4(255, 255, 255, 0));
@@ -962,20 +1018,27 @@ static void testScanOnlyStoredBridge() {
   CHECK(hueScanOffer(s, hueIp4(192, 168, 100, 9), "C42996FFFECA6703", nullptr));
 }
 
-// The TIN-1232 Bridge Pro's unauthenticated /api/config (shape of a real answer).
+// The TIN-1232 Bridge Pro's unauthenticated /api/config as it answered on 2026-12-03. Its "mac"
+// (…:ba:67:03) is not the MAC in its bridgeid (…CA6703, also its ARP MAC), so "mac" is not checked.
 static const char *kBridgeProConfig =
-    "{\"name\":\"Hue Bridge Pro\",\"datastoreversion\":\"182\",\"swversion\":\"1972004020\","
-    "\"apiversion\":\"1.72.0\",\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\","
+    "{\"name\":\"Hue Bridge pro\",\"datastoreversion\":\"199\",\"swversion\":\"2071632000\","
+    "\"apiversion\":\"1.78.0\",\"mac\":\"c4:29:96:ba:67:03\",\"bridgeid\":\"C42996FFFECA6703\","
     "\"factorynew\":false,\"replacesbridgeid\":null,\"modelid\":\"BSB003\",\"starterkitid\":\"\"}";
 
 static void testBridgeConfigValid() {
   char id[17] = "";
   CHECK(hueBridgeConfigValid(kBridgeProConfig, id));
   CHECK_STR(id, "C42996FFFECA6703");
-  // Square Bridge, upper-case MAC.
+  // Square Bridge, lower-case id.
   CHECK(hueBridgeConfigValid(
       "{\"mac\":\"00:17:88:AB:CD:EF\",\"bridgeid\":\"001788fffeabcdef\",\"modelid\":\"BSB002\"}", id));
   CHECK_STR(id, "001788fffeabcdef");
+  // "mac" is ignored: missing, malformed or not matching the bridgeid.
+  CHECK(hueBridgeConfigValid("{\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
+  CHECK(hueBridgeConfigValid(
+      "{\"mac\":\"c42996ca6703\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
+  CHECK(hueBridgeConfigValid(
+      "{\"mac\":\"c4:29:96:ca:67:04\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
 
   // A bridgeid alone (any HTTPS host could send one) is not enough.
   CHECK(!hueBridgeConfigValid("{\"bridgeid\":\"C42996FFFECA6703\"}", id));
@@ -990,12 +1053,7 @@ static void testBridgeConfigValid() {
       "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003 \"}", id));
   CHECK(!hueBridgeConfigValid(
       "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB-003\"}", id));
-  // MAC that does not give the bridgeid.
-  CHECK(!hueBridgeConfigValid(
-      "{\"mac\":\"c4:29:96:ca:67:04\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
-  CHECK(!hueBridgeConfigValid(
-      "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFFCA6703\",\"modelid\":\"BSB003\"}", id));
-  // Malformed ids and MACs.
+  // Malformed ids.
   CHECK(!hueBridgeConfigValid(
       "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA670\",\"modelid\":\"BSB003\"}", id));
   CHECK(!hueBridgeConfigValid(
@@ -1003,11 +1061,8 @@ static void testBridgeConfigValid() {
   CHECK(!hueBridgeConfigValid(
       "{\"mac\":\"c4:29:96:ca:67:03\",\"bridgeid\":\"C42996FFFECA67GZ\",\"modelid\":\"BSB003\"}", id));
   CHECK(!hueBridgeConfigValid(
-      "{\"mac\":\"c4-29-96-ca-67-03\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
-  CHECK(!hueBridgeConfigValid(
-      "{\"mac\":\"c42996ca6703\",\"bridgeid\":\"C42996FFFECA6703\",\"modelid\":\"BSB003\"}", id));
-  CHECK(!hueBridgeConfigValid(
       "{\"mac\":\"c4:29:96:ca:67:0x\",\"bridgeid\":\"C42996FFFECA670X\",\"modelid\":\"BSB003\"}", id));
+  CHECK(!hueBridgeConfigValid("{\"bridgeid\":\"\",\"modelid\":\"BSB003\"}", id));
   CHECK(!hueBridgeConfigValid("", id));
   CHECK(!hueBridgeConfigValid(nullptr, id));
   CHECK(!hueBridgeConfigValid("<html>404</html>", id));
@@ -1150,6 +1205,7 @@ int main() {
   testScanWideMaskCappedToOwn24();
   testScanNarrowMasks();
   testScanTopOfAddressSpace();
+  testScanSecondPass();
   testScanOnlyStoredBridge();
   testBridgeConfigValid();
   testHttpParse();
