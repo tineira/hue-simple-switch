@@ -16,3 +16,12 @@ mkdir -p "$OUT_DIR"
 # Stubs first, so <Arduino.h> and friends resolve to test/host/stubs.
 $CXX "${FLAGS[@]}" -I test/host/stubs -I . test/host/test_parsers.cpp -o "$OUT_DIR/test_parsers"
 "$OUT_DIR/test_parsers"
+
+# Home Wi-Fi networks (list, sealed blobs, join rules, USB lines). The sealed-blob tests open
+# WebCrypto vectors with OpenSSL's libcrypto (libssl-dev on the runner); the board uses mbedTLS.
+if ! printf '#include <openssl/evp.h>\n#include <openssl/kdf.h>\n' | $CXX -x c++ -E - >/dev/null 2>&1; then
+  echo "test_wifi needs the OpenSSL headers (libssl-dev)" >&2
+  exit 1
+fi
+$CXX "${FLAGS[@]}" -I test/host/stubs -I . test/host/test_wifi.cpp -o "$OUT_DIR/test_wifi" -lcrypto
+"$OUT_DIR/test_wifi"
