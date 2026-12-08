@@ -31,3 +31,14 @@ static const SealVec kVecs[] = {
     {"bad_pad", "primary", "Casa", nullptr,
      "AUcnveZQux3eMT-7JZIx-RQmY9BLnM7qdwntFRoOzn4MlZyjqrG4v8bN1NviD7ZANz7_RE_ZnkgMtUfxFuDRg0TnoWW9jVUXWzRj_9e7poRaGPFzmfHUGOHt02-gINYVVFfmBafSJ2gmCh7cBjLymQKmOR_ID5WpTWBXLH9N"},
 };
+
+// The fixed vector in the console's docs/device-api.md ("Test vector"), read from its table by
+// the same script: the browser and both firmwares test these exact bytes.
+static const char kDocSkHex[] = "436c3f8ceecc416efefbbc15c07e2039831334ff4de955aecec2aab35fbef152";
+static const char kDocPkB64u[] = "lOA59w7_o7azx_RmYCZMbnZFfvrhYtovmzI0u4XEaXM";
+static const char kDocMac[] = "aabbccddeeff";
+static const char kDocRole[] = "backup";
+static const char kDocSsid[] = "Tomas\xe2""\x80""\x99""s iPhone";
+static const char kDocPassword[] = "hunter22";
+static const char kDocSealed[] =
+    "ASFlq33Pf7r833i1MuhA2tGKmpKXeflNFFMQlbZs0UEUAAECAwQFBgcICQoLEHqmNL3wkL0Q6YYFkpcnHaP02EeG6jcV8p57W3jHPTR4fD5vKIqkbIgCZgrmN-wXMM_fAZCZ5sRo1toDj3SRx2wW5FLlmTDZoMsoqFAN7LFE";

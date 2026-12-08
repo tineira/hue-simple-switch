@@ -8,10 +8,15 @@
 #include "soc/lp_aon_reg.h"
 #include "log.h"
 #include "console.h"
+#include "usb_line.h"
+#include "home_wifi.h"
 
-// Improv Serial + ASCII HUESET/HUEGET/HUEPAIR/HUECLR/HUEBOOT; contract: console docs/usb-protocol.md.
-// HUEBOOT restarts into the ROM serial bootloader so the console can flash without the BOOT button.
-// No WebServer / SoftAP. Arduino remembers STA; NVS namespace console holds token/url.
+// Improv Serial + ASCII HUESET/HUEGET/HUEPAIR/HUECLR/HUEBOOT/HUEPUB/HUENET; contract: console
+// docs/usb-protocol.md. HUEBOOT restarts into the ROM serial bootloader so the console can flash
+// without the BOOT button. No WebServer / SoftAP. Wi-Fi credentials live in NVS `wifi` (home_wifi.h):
+// Improv writes the primary, HUENET the secondary and the backup. NVS `console` holds token/url.
+// ASCII lines: at most 320 bytes before the `\n` (usb_line.h); a longer one answers HUEERR long.
+// A HUENET line carries a password: it is never logged and wiped once parsed.
 
 static const uint8_t kImprovVer = 1;
 static const uint8_t kImprovState = 0x01;
@@ -27,6 +32,7 @@ static const uint8_t kImprovErrNone = 0x00;
 static const uint8_t kImprovErrInvalid = 0x01;
 static const uint8_t kImprovErrUnknown = 0x02;
 static const uint8_t kImprovErrConnect = 0x03;
+static const uint8_t kImprovErrUnknownError = 0xFF;  // joined, but the network could not be stored
 
 static const uint8_t kImprovWifiSettings = 0x01;
 static const uint8_t kImprovReqState = 0x02;
@@ -36,10 +42,6 @@ static const uint8_t kImprovReqScan = 0x04;
 static const unsigned long kImprovConnectMs = 20000UL;
 static const unsigned long kImprovByteMs = 500;
 static const size_t kUsbImprovMax = 280;
-static const size_t kUsbAsciiMax = 192;
-
-inline bool gWifiHaveCreds = false;
-inline bool gWifiForgotten = false;
 
 enum UsbParse {
   USB_IDLE = 0,
@@ -51,25 +53,20 @@ inline UsbParse gUsbParse = USB_IDLE;
 inline uint8_t gUsbImprov[kUsbImprovMax];
 inline size_t gUsbImprovLen = 0;
 inline unsigned long gUsbImprovMs = 0;
-inline char gUsbAscii[kUsbAsciiMax];
-inline size_t gUsbAsciiLen = 0;
+inline UsbLineReader gUsbLine;
 
 inline bool gImprovConnecting = false;
+// The network Improv is joining, stored as the primary once it connects (wiped either way).
+inline uint8_t gImprovSsid[33];
+inline size_t gImprovSsidLen = 0;
+inline char gImprovPass[65];
+inline size_t gImprovPassLen = 0;
 inline unsigned long gImprovConnectAt = 0;
 inline volatile bool gImprovScanPending = false;
 inline bool gImprovScanStarted = false;
 inline bool gImprovScanDefer = false;
 inline unsigned long gImprovScanAt = 0;
 inline unsigned long gImprovScanKickAt = 0;
-
-inline bool wifiArduinoCreds() {
-  wifi_config_t cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) {
-    return false;
-  }
-  return cfg.sta.ssid[0] != 0;
-}
 
 inline bool usbWifiBusy() {
   return gImprovConnecting || gImprovScanPending;
@@ -159,58 +156,21 @@ inline void usbReplyLine(const char *s) {
   Serial.print('\n');
 }
 
-inline void wifiBootConnect() {
-  if (gWifiForgotten) {
-    gWifiHaveCreds = false;
-    return;
-  }
-  WiFi.persistent(true);
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-
-  if (wifiArduinoCreds()) {
-    gWifiHaveCreds = true;
-    wifi_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    esp_wifi_get_config(WIFI_IF_STA, &cfg);
-    WiFi.begin();
-    LOG("WiFi: STA ssid=%s\n", (const char *)cfg.sta.ssid);
-    return;
-  }
-  gWifiHaveCreds = false;
-  LOGLN("WiFi: no creds — Improv/HUESET on USB");
+inline void usbImprovWipe() {
+  wifiWipe(gImprovSsid, sizeof(gImprovSsid));
+  wifiWipe(gImprovPass, sizeof(gImprovPass));
+  gImprovSsidLen = 0;
+  gImprovPassLen = 0;
 }
 
-inline void wifiRetryStored() {
-  WiFi.disconnect();
-  WiFi.begin();
-}
-
-// Erases Arduino's STA. disconnect(erase) does not write if not associated.
-inline void wifiForgetSta() {
-  gWifiForgotten = true;
-  gWifiHaveCreds = false;
+// HUECLR: the credentials and the key (home_wifi.h), and any Improv in progress.
+inline void usbForgetWifi() {
   gImprovConnecting = false;
   gImprovScanPending = false;
   gImprovScanStarted = false;
   gImprovScanDefer = false;
-
-  WiFi.persistent(true);
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-
-  wifi_config_t blank;
-  memset(&blank, 0, sizeof(blank));
-  esp_wifi_set_config(WIFI_IF_STA, &blank);
-  if (WiFi.status() == WL_CONNECTED) {
-    esp_wifi_disconnect();
-    const unsigned long start = millis();
-    while (WiFi.status() == WL_CONNECTED && (millis() - start) < 300UL) {
-      delay(10);
-    }
-  }
-  memset(&blank, 0, sizeof(blank));
-  esp_wifi_set_config(WIFI_IF_STA, &blank);
+  usbImprovWipe();
+  wifiForgetAll();
 }
 
 inline void usbHandleWifiSettings(const uint8_t *data, uint8_t dataLen) {
@@ -233,12 +193,18 @@ inline void usbHandleWifiSettings(const uint8_t *data, uint8_t dataLen) {
     return;
   }
 
-  char ssid[33];
-  char pass[65];
-  memcpy(ssid, data + 1, ssidLen);
-  ssid[ssidLen] = 0;
-  memcpy(pass, data + 2 + ssidLen, passLen);
-  pass[passLen] = 0;
+  // A NUL inside the name or password cannot reach the Wi-Fi driver.
+  if (memchr(data + 1, 0, ssidLen) || memchr(data + 2 + ssidLen, 0, passLen)) {
+    usbSendError(kImprovErrInvalid);
+    return;
+  }
+  usbImprovWipe();
+  memcpy(gImprovSsid, data + 1, ssidLen);
+  gImprovSsid[ssidLen] = 0;
+  gImprovSsidLen = ssidLen;
+  memcpy(gImprovPass, data + 2 + ssidLen, passLen);
+  gImprovPass[passLen] = 0;
+  gImprovPassLen = passLen;
 
   gImprovScanPending = false;
   gImprovScanStarted = false;
@@ -246,12 +212,12 @@ inline void usbHandleWifiSettings(const uint8_t *data, uint8_t dataLen) {
   WiFi.scanDelete();
   gImprovConnecting = true;
   gImprovConnectAt = millis();
-  gWifiHaveCreds = true;
-  WiFi.persistent(true);
+  // The driver stores nothing (WiFi.persistent(false) since boot): the list gets the network only
+  // once the join works (usbPoll), so a failed join stores nothing.
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.disconnect();
-  WiFi.begin(ssid, pass);
+  WiFi.disconnect(false, false);
+  WiFi.begin(reinterpret_cast<const char *>(gImprovSsid), gImprovPass);
   usbSendState();
 }
 
@@ -503,22 +469,10 @@ inline String usbNvsString(const char *ns, const char *key) {
   return v;
 }
 
-inline String usbStaSsid() {
-  wifi_config_t cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) {
-    return String();
-  }
-  char ssid[33];
-  memset(ssid, 0, sizeof(ssid));
-  memcpy(ssid, cfg.sta.ssid, 32);
-  memset(&cfg, 0, sizeof(cfg));
-  return String(ssid);
-}
-
 inline void usbHandleHueget() {
   const bool up = WiFi.status() == WL_CONNECTED;
-  const String ssid = usbStaSsid();
+  char ssid[33];
+  wifiPrimarySsid(ssid);  // the current primary's SSID, not the network in use
   const String ip = up ? WiFi.localIP().toString() : String();
   const String bid = usbNvsString("hue", "bid");
   const String bip = usbNvsString("hue", "ip");
@@ -543,7 +497,7 @@ inline void usbHandleHueget() {
 #else
   usbAppendField(line, "chip", "c6");
 #endif
-  usbAppendField(line, "ssid", ssid.c_str());
+  usbAppendField(line, "ssid", ssid);
   usbAppendField(line, "wifi", up ? "up" : "down");
   usbAppendField(line, "ip", up ? ip.c_str() : "");
   usbAppendField(line, "bid", bid.c_str());
@@ -569,11 +523,51 @@ inline void usbHandleHueclr() {
   gNvsEpoch++;
   gNeedConsoleSync = false;
   huePairStop();
-  wifiForgetSta();
+  usbForgetWifi();
   consoleForgetSaved();
   hueForgetSaved();
   recipesWipe();
   usbReplyLine("HUEOK clear");
+}
+
+// HUEPUB: the Wi-Fi public key, created first if there is none (also right after HUECLR).
+inline void usbHandleHuepub() {
+  char pk[48];
+  if (!wifiPublicKey(pk)) {
+    usbReplyLine("HUEERR key");
+    return;
+  }
+  char line[64];
+  snprintf(line, sizeof(line), "HUEPUB %s", pk);
+  usbReplyLine(line);
+}
+
+// HUENET <role> <ssid> <password>: the current secondary or backup (an empty SSID removes the
+// role). Does not join. The line holds a password: wiped here, never logged.
+inline void usbHandleHuenet(char *line) {
+  static HuenetArgs a;
+  const HuenetErr e = huenetParse(line, a);
+  wifiWipe(line, strlen(line));
+  if (e != HUENET_OK) {
+    wifiWipe(&a, sizeof(a));
+    usbReplyLine(huenetErrText(e));
+    return;
+  }
+  if (!wifiKeyEnsure()) {
+    wifiWipe(&a, sizeof(a));
+    usbReplyLine("HUEERR key");
+    return;
+  }
+  char id[9];
+  const bool ok = wifiUsbStore(a.role, a.ssid, a.ssidLen, reinterpret_cast<const char *>(a.pass), a.passLen, false, id);
+  wifiWipe(&a, sizeof(a));
+  if (!ok) {
+    usbReplyLine("HUEERR nvs");
+    return;
+  }
+  // Register again with the new wifi_list before the next poll.
+  gNeedConsoleSync = true;
+  usbReplyLine("HUEOK net");
 }
 
 // Reply, let the line leave over USB, then restart into ROM download mode.
@@ -611,6 +605,14 @@ inline void usbHandleAscii(char *line) {
     usbHandleHueboot();
     return;
   }
+  if (strcmp(line, "HUEPUB") == 0) {
+    usbHandleHuepub();
+    return;
+  }
+  if (strncmp(line, "HUENET", 6) == 0 && (line[6] == 0 || line[6] == ' ')) {
+    usbHandleHuenet(line);
+    return;
+  }
   if (strncmp(line, "HUESET", 6) == 0 && (line[6] == 0 || line[6] == ' ')) {
     usbHandleHueset(line);
     return;
@@ -632,8 +634,8 @@ inline void usbFeed(uint8_t b) {
     }
     if (b >= 32 && b < 127) {
       gUsbParse = USB_ASCII;
-      gUsbAsciiLen = 0;
-      gUsbAscii[gUsbAsciiLen++] = (char)b;
+      gUsbLine.reset();
+      gUsbLine.feed(b);
     }
     return;
   }
@@ -668,23 +670,19 @@ inline void usbFeed(uint8_t b) {
     return;
   }
 
-  // ASCII
-  if (b == '\n') {
-    if (gUsbAsciiLen && gUsbAscii[gUsbAsciiLen - 1] == '\r') {
-      gUsbAsciiLen--;
-    }
-    gUsbAscii[gUsbAsciiLen] = 0;
-    usbHandleAscii(gUsbAscii);
+  // ASCII: at most 320 bytes; a longer line is discarded up to its `\n` and answered once.
+  const UsbLineEvent ev = gUsbLine.feed(b);
+  if (ev == USB_LINE_READY) {
+    usbHandleAscii(gUsbLine.buf);
+    wifiWipe(gUsbLine.buf, sizeof(gUsbLine.buf));
+    gUsbLine.reset();
     gUsbParse = USB_IDLE;
-    gUsbAsciiLen = 0;
-    return;
-  }
-  if (gUsbAsciiLen + 1 >= kUsbAsciiMax) {
+  } else if (ev == USB_LINE_LONG) {
+    wifiWipe(gUsbLine.buf, sizeof(gUsbLine.buf));
+    gUsbLine.reset();
     gUsbParse = USB_IDLE;
-    gUsbAsciiLen = 0;
-    return;
+    usbReplyLine("HUEERR long");
   }
-  gUsbAscii[gUsbAsciiLen++] = (char)b;
 }
 
 inline void usbPoll() {
@@ -697,13 +695,25 @@ inline void usbPoll() {
   }
 
   if (gImprovConnecting) {
-    if (WiFi.status() == WL_CONNECTED) {
+    // The network Improv asked for, not one the board was still on.
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == String(reinterpret_cast<const char *>(gImprovSsid))) {
       gImprovConnecting = false;
-      gWifiHaveCreds = true;
-      usbSendState();
-      usbSendNextUrl(kImprovWifiSettings);
+      // Joined: the current primary with a new `u` id (erases the primary's next and the driver's
+      // copy, nrev = 0), then register again before the next poll.
+      const bool stored = wifiImprovStored(gImprovSsid, gImprovSsidLen, gImprovPass, gImprovPassLen);
+      usbImprovWipe();
+      if (stored) {
+        gNeedConsoleSync = true;
+        usbSendState();
+        usbSendNextUrl(kImprovWifiSettings);
+      } else {
+        usbSendError(kImprovErrUnknownError);
+        usbSendState();
+      }
     } else if (millis() - gImprovConnectAt >= kImprovConnectMs) {
       gImprovConnecting = false;
+      usbImprovWipe();
+      WiFi.disconnect(false, false);
       usbSendError(kImprovErrConnect);
       usbSendState();
     }

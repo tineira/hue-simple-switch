@@ -2,7 +2,7 @@
 
 // Home Wi-Fi networks: which credential to join, when to scan, when to move and when to restart,
 // as a state machine driven by a clock value, the link state and scan results. No device
-// includes: test/host drives it with a stub clock; wifi.h runs its actions on the board.
+// includes: test/host drives it with a stub clock; home_home_wifi.h runs its actions on the board.
 // Rules: console docs/device-api.md and contract #101, "Joining and staying connected"; design
 // TIN-1526, "Firmware rules the review added". Values: wifi_cfg.h.
 //

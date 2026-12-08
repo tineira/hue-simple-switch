@@ -23,10 +23,11 @@ static const uint32_t kWifiScanMsPerChannel = 120;          // active scan time 
 static const uint32_t kWifiCycleGapMs = 2UL * 1000UL;       // pause between two passes over every credential
 
 // --- The list ---
-// Five listed credentials (primary and secondary current and next, backup) plus at most one kept
-// (dropped, not yet erasable) credential per role.
+// Five listed credentials (primary and secondary current and next, backup) plus at most two kept
+// (dropped, not yet erasable) ones, at most one per role (console docs: up to 7).
 static const uint8_t kWifiMaxListed = 5;
-static const uint8_t kWifiMaxCreds = 8;
+static const uint8_t kWifiMaxKept = 2;
+static const uint8_t kWifiMaxCreds = kWifiMaxListed + kWifiMaxKept;
 static const uint8_t kWifiMaxItems = 8;  // items accepted in a `networks` list before it is rejected
 static const uint32_t kWifiMaxCounter = 9999999UL;  // `u` ids stop at u9999999 (8 characters)
 

@@ -2,7 +2,7 @@
 
 // Sealed format v1 (console docs/device-api.md, § Home Wi-Fi networks, "Sealed format v1"):
 // the blob checks, the HKDF salt and info, the AAD and the padding, with no device includes.
-// The three primitives come from the caller (mbedTLS on the board, wifi.h; OpenSSL in test/host).
+// The three primitives come from the caller (mbedTLS on the board, home_wifi.h; OpenSSL in test/host).
 //
 //   shared = X25519(sk, epk)                      all-zero: rejected
 //   key    = HKDF-SHA256(ikm shared, salt epk || wifi_pk, info "hue-wifi-v1" || mac), 32 bytes

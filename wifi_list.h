@@ -1,7 +1,7 @@
 #pragma once
 
 // Home Wi-Fi networks: the switch's list of credentials and the rules that change it, with no
-// device includes (test/host builds this file; wifi.h is the NVS and Wi-Fi glue).
+// device includes (test/host builds this file; home_home_wifi.h is the NVS and Wi-Fi glue).
 // Contract: console docs/device-api.md, § Home Wi-Fi networks; design TIN-1526 (invariants 5–9).
 //
 // - Each credential is one NVS blob `n_<id>` in namespace `wifi` (wifiCredEncode below); `nrev`
@@ -16,7 +16,7 @@
 //   listed credential of the same role (never after `backup`). Until then it is kept, marked in
 //   its blob, left out of `wifi_list`, and tried last for its role. A dropped `backup` or a
 //   credential of a role the list no longer has follows kEraseDroppedWithoutSameRole. At most one
-//   kept credential per role (wifiKeptRank).
+//   kept credential per role (wifiKeptRank) and kWifiMaxKept in all, so at most 7 credentials.
 //
 // Nothing here logs a password or a sealed value.
 
@@ -468,6 +468,32 @@ inline WifiApplyResult wifiApplyNetworks(WifiList &held, const WifiNetList &in, 
         eraseNow[i] = true;
       }
     }
+  }
+  // At most kWifiMaxKept in all: the one the switch is on, then home roles before the backup,
+  // then the per-role rank. The others are erased now.
+  for (;;) {
+    int kept = 0;
+    int worst = -1;
+    int worstScore = 0;
+    for (uint8_t i = 0; i < held.n; i++) {
+      if (!keep[i]) {
+        continue;
+      }
+      kept++;
+      const WifiCred &c = held.c[i];
+      const bool on = onId && onId[0] && strcmp(c.id, onId) == 0;
+      const bool home = c.role == WIFI_ROLE_PRIMARY || c.role == WIFI_ROLE_SECONDARY;
+      const int score = (on ? 100 : 0) + (home ? 10 : 0) + wifiKeptRank(c, c.kept, onId);
+      if (worst < 0 || score < worstScore) {
+        worst = i;
+        worstScore = score;
+      }
+    }
+    if (kept <= kWifiMaxKept) {
+      break;
+    }
+    keep[worst] = false;
+    eraseNow[worst] = true;
   }
   for (uint8_t i = 0; i < held.n; i++) {
     if (keep[i] && t.n < kWifiSlots) {

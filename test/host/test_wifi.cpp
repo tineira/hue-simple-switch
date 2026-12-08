@@ -1,7 +1,7 @@
 // Host tests for home Wi-Fi networks (TIN-1529): wifi_util.h, wifi_seal.h, wifi_list.h,
 // wifi_join.h and usb_line.h. Plain C++ against test/host/stubs; the sealed-blob tests open
 // vectors made with Node WebCrypto (wifi_vectors.h) using OpenSSL's libcrypto for the three
-// primitives (the board uses mbedTLS for them, wifi.h). Run with test/host/run.sh.
+// primitives (the board uses mbedTLS for them, home_wifi.h). Run with test/host/run.sh.
 
 #include <Arduino.h>
 
@@ -258,6 +258,24 @@ static void testSealVectors() {
   wifiB64UrlEncode(blob, 126, re);
   v2.sealed = re;
   CHECK(!openVec(v2, kVecMac, "primary", "Casa", nullptr));
+}
+
+// The console docs' fixed vector: the same bytes the browser and the other firmware test.
+static void testSealDocVector() {
+  const std::vector<uint8_t> sk = unhex(kDocSkHex);
+  uint8_t pk[32];
+  CHECK(wifiB64UrlDecode(kDocPkB64u, strlen(kDocPkB64u), pk, sizeof(pk)) == 32);
+  uint8_t derived[32];
+  const uint8_t base[32] = {9};
+  CHECK(osslX25519(sk.data(), base, derived) && memcmp(derived, pk, 32) == 0);
+  char pass[65];
+  size_t n = 0;
+  const uint8_t role = wifiRoleFromName(kDocRole, strlen(kDocRole));
+  CHECK(wifiSealOpen(kOssl, kDocSealed, strlen(kDocSealed), kDocMac, role,
+                     reinterpret_cast<const uint8_t *>(kDocSsid), strlen(kDocSsid), sk.data(), pk, pass, &n));
+  CHECK_STR(std::string(pass, n), kDocPassword);
+  CHECK(!wifiSealOpen(kOssl, kDocSealed, strlen(kDocSealed), kDocMac, WIFI_ROLE_PRIMARY,
+                      reinterpret_cast<const uint8_t *>(kDocSsid), strlen(kDocSsid), sk.data(), pk, pass, &n));
 }
 
 // Fake primitives: record what wifiSealOpen hands them, and decide the outcome.
@@ -673,6 +691,32 @@ static void testEraseRules() {
        6, 1);
   CHECK(apply(l, nets(7, {item("c2", "primary", false, "Casa", "pw:c")}), "u1", st).err == WIFI_APPLY_OK);
   CHECK(wifiListFind(l, "u1") >= 0 && wifiListFind(l, "c1") < 0);
+  // At most two kept in all (7 credentials): a third one goes, the backup first.
+  if (!kEraseDroppedWithoutSameRole) {
+    seed(st, l,
+         {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_SECONDARY, false, "Piso", "b"),
+          cred("u3", WIFI_ROLE_BACKUP, false, "Phone", "c")},
+         6, 3);
+    CHECK(apply(l, nets(7, {item("c1", "primary", false, "Casa2", "pw:x"), item("c2", "secondary", false, "Piso2", "pw:y"),
+                            item("c3", "backup", false, "Phone2", "pw:z")}),
+                "", st)
+              .err == WIFI_APPLY_OK);
+    int kept = 0;
+    for (uint8_t i = 0; i < l.n; i++) kept += l.c[i].kept;
+    CHECK(kept == 2 && l.n == 5);
+    CHECK(wifiListFind(l, "u3") < 0 && st.blobs.count("u3") == 0);
+    CHECK(wifiListFind(l, "u1") >= 0 && wifiListFind(l, "u2") >= 0);
+    // ...unless the switch is on the backup: then it stays, and a home one goes.
+    seed(st, l,
+         {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_SECONDARY, true, "Piso", "b"),
+          cred("u3", WIFI_ROLE_BACKUP, false, "Phone", "c")},
+         6, 3);
+    CHECK(apply(l, nets(7, {item("c1", "primary", false, "Casa2", "pw:x"), item("c2", "secondary", false, "Piso2", "pw:y"),
+                            item("c3", "backup", false, "Phone2", "pw:z")}),
+                "u3", st)
+              .err == WIFI_APPLY_OK);
+    CHECK(wifiListFind(l, "u3") >= 0 && wifiListFind(l, "u1") >= 0 && wifiListFind(l, "u2") < 0);
+  }
   // A kept id the console lists again becomes listed (unmarked).
   CHECK(apply(l, nets(8, {item("u1", "primary", false, "Casa")}), "u1", st).err == WIFI_APPLY_OK);
   CHECK(wifiListFind(l, "u1") >= 0 && !l.c[wifiListFind(l, "u1")].kept);
@@ -1036,7 +1080,9 @@ static void testJoinLeaveBackup() {
     return tryTimes.size() >= 6;
   }, 5u * 3600u * 1000u, 1000);
   CHECK(tryTimes.size() >= 6);
-  CHECK(s.on == "b" && s.connected);  // back on the backup after each failed try
+  // Back on the backup at once after each failed try.
+  CHECK(s.runUntil([&] { return s.j.state() == WifiJoin::ST_CONNECTED; }, 5000, 500));
+  CHECK(s.on == "b" && s.connected);
   if (tryTimes.size() >= 6) {
     const uint32_t step[] = {10, 20, 40, 60, 60};
     for (int i = 0; i < 5; i++) {
@@ -1175,7 +1221,7 @@ static void testJoinRestarts() {
   c.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Casa")};
   c.start(1000, true);
   c.works = {"p"};
-  c.runUntil([&] { return c.connected; }, 5000);
+  CHECK(c.runUntil([&] { return c.j.state() == WifiJoin::ST_CONNECTED; }, 5000));
   CHECK(!c.j.chipRestartUsed());
 }
 
@@ -1206,6 +1252,7 @@ int main() {
   testJsonMember();
   testIds();
   testSealVectors();
+  testSealDocVector();
   testSealRules();
   testBlobCodec();
   testParseNetworks();
