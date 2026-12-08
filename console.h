@@ -11,9 +11,10 @@
 #include "channels.h"
 #include "recipes.h"
 #include "snapshot.h"
+#include "home_wifi.h"
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "0.8.1"
+#define FIRMWARE_VERSION "0.9.0"
 #endif
 
 // Fallback cadence when the console sends no X-Poll-Sec (older console).
@@ -231,10 +232,13 @@ inline bool consoleRegister(const HueCreds &c) {
     return false;
   }
 
+  // USB writes this register reports (the next poll waits for a register after one).
+  const uint32_t usbWrites = gWifiUsbWrites;
   String payload;
-  // Fixed part: ~150 bytes of ids plus ~40 per channel (7 channels), with room to spare, so the
-  // big snapshot String is not reallocated while it is appended.
-  payload.reserve(lights.length() + rooms.length() + scenes.length() + 512);
+  // Fixed part: ~150 bytes of ids plus ~40 per channel (7 channels), the Wi-Fi key and list
+  // (up to ~900 bytes), with room to spare, so the big snapshot String is not reallocated while
+  // it is appended.
+  payload.reserve(lights.length() + rooms.length() + scenes.length() + 1536);
   payload += "{\"mac\":";
   jsonAppendEscaped(payload, deviceMacHex().c_str());
   payload += ",\"firmware\":";
@@ -251,6 +255,7 @@ inline bool consoleRegister(const HueCreds &c) {
   payload += rooms;
   payload += ",\"scenes\":";
   payload += scenes;
+  wifiAppendRegister(payload);  // wifi_pk and wifi_list (no passwords)
   payload += '}';
 
   String body;
@@ -261,6 +266,7 @@ inline bool consoleRegister(const HueCreds &c) {
     return false;
   }
   gConsoleRegistered = true;
+  gWifiRegisteredWrites = usbWrites;
   LOG("console registered mac=%s\n", deviceMacHex().c_str());
   return true;
 }
@@ -278,6 +284,8 @@ inline void consoleFetchConfig() {
   path += "&rev=";
   path += sentRev;
   otaAppendQuery(path);
+  char sentNetError[20];
+  wifiAppendQuery(path, sentNetError);  // net, wifi, net_error once
   String body;
   unsigned long pollSec = 0;
   const int code = consoleHttp("GET", path, nullptr, &body, &pollSec);
@@ -285,6 +293,7 @@ inline void consoleFetchConfig() {
   if (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT) {
     // No header (older console): back to the fallback cadence.
     gConsolePollMs = pollSec ? constrain(pollSec, kPollMinSec, kPollMaxSec) * 1000UL : 0;
+    wifiPollAccepted(sentNetError);
     otaPollAccepted();
   } else if (code == HTTP_CODE_UNAUTHORIZED) {
     gConsolePollMs = kPollMaxSec * 1000UL;
@@ -308,6 +317,13 @@ inline void consoleFetchConfig() {
   }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
+  // Likewise `networks`: read now, applied by consoleDoSync once this body is freed. Only from an
+  // https:// console (verified TLS): a plain-http LAN console gets no password changes applied.
+  if (consoleBaseUrl().startsWith("https://")) {
+    wifiParsePoll(body.c_str());
+  } else if (jsonHasKey(body.c_str(), "networks")) {
+    LOGLN("wifi: networks ignored: the console is not https");
+  }
   // Parse into the stage buffer (only this task writes it), then swap under the lock.
   uint32_t rev = 0;
   if (!recipesParseConfig(body.c_str(), &rev)) {
@@ -371,6 +387,11 @@ inline void consoleDoSync() {
   if (gHueRepairActive) {
     return;
   }
+  // A USB Wi-Fi write (Improv, HUENET, the migration) since the last register: register again so
+  // the console learns the new `u` id before it sends a list.
+  if (wifiNeedsRegister()) {
+    gConsoleRegistered = false;
+  }
   if (gConsoleBootSyncDone &&
       (!gConsoleRegistered || (count > 0 && now - gConsoleLastRegisterMs >= kPollArmedMs))) {
     gConsoleLastRegisterMs = now;
@@ -379,7 +400,13 @@ inline void consoleDoSync() {
   if (gNvsEpoch != epoch || gHueRepairActive) {
     return;
   }
+  // Polls go on either way (config, OTA, its confirmation); until that register went through,
+  // a `networks` list is ignored (wifiApplyPending) and the next sync registers again.
   consoleFetchConfig();
+  // `networks` from that poll: opened and applied now that its body is freed.
+  if (gNvsEpoch == epoch) {
+    wifiApplyPending(epoch);
+  }
   // The poll's connection is closed and its body freed: the download runs alone (spec §4.1).
   if (gNvsEpoch == epoch && consoleConfigured() && !gHueRepairActive) {
     otaMaybeApply();

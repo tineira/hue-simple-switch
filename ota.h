@@ -119,6 +119,8 @@ inline void otaConfirm() {
     const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
     LOG("ota: %s confirmed (%d)\n", FIRMWARE_VERSION, static_cast<int>(err));
   }
+  // The driver's copy of the network, kept until now so a rollback could still join (home_wifi.h).
+  wifiOnOtaConfirmed();
   Preferences p;
   if (p.begin("ota", true)) {
     const bool pending = p.isKey("try");

@@ -4,6 +4,14 @@ User-facing release notes for the Simple switch (XIAO ESP32-C6 with wired button
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.9.0 — 2026-12-08
+
+- The switch can know up to three Wi-Fi networks for your home: the main one, a second one for a home that needs two, and a backup, such as your phone's hotspot. It keeps the network you already set up, so nothing changes after the update until you add more.
+- You can change your Wi-Fi password, or move to a new router, without taking the switch out of the wall: prepare the change in the console, and the switch moves to the new network by itself once the router changes.
+- The switch picks the home network with the best signal, and moves to a clearly stronger one when its signal is poor, only while nobody is pressing a button.
+- If every home network is down for a few minutes, the switch joins the backup so you can still reach it from the console, and goes back to a home network as soon as one is available. A short router restart does not send it to the backup.
+- Without any network, the switch keeps trying for as long as it has power: a hotspot turned on hours later is joined within about a minute, with no need to cut its power.
+
 ### 0.8.1 — 2026-12-03
 
 - Pairing with the Hue Bridge works even when the switch cannot find the Bridge the usual ways: it now looks for the Bridge on your home network by itself. Before, pairing could run out of time even with the Bridge's button pressed.

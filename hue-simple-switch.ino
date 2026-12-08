@@ -23,8 +23,6 @@ String gHueAppKey;
 extern "C" bool verifyRollbackLater() { return true; }
 
 static bool gWifiWasUp = false;
-static bool gWifiBootTried = false;
-static unsigned long gWifiLastTryMs = 0;
 
 static void usbPump(unsigned long ms) {
   const unsigned long start = millis();
@@ -63,6 +61,9 @@ void setup() {
   Serial.begin(115200);
   // USB CDC: without a PC, write() waits for the host. 100 ms: 0 dropped writes when tx_lock was busy.
   Serial.setTxTimeoutMs(100);
+  // Before anything reaches the Wi-Fi driver (an Improv packet included): persistence off, the
+  // list and key loaded, the driver's old network migrated (home_wifi.h).
+  wifiBegin();
   usbPoll();
   usbPump(200);
 
@@ -72,6 +73,9 @@ void setup() {
 
   LOG("hue-simple-switch\n");
   LOG("firmware %s\n", FIRMWARE_VERSION);
+#if SERIAL_DEBUG
+  wifiSelfTest();
+#endif
 
   gOnHueWait = []() { usbPoll(); };
 
@@ -85,15 +89,9 @@ void setup() {
   consoleWorkerBegin();
   usbPoll();
 
-  // Web Serial DTR-resets the C6; Scan/ping can arrive during boot.
-  // Do not WiFi.begin over an Improv scan, and keep usbPoll alive if STA fails.
+  // Web Serial DTR-resets the C6; Scan/ping can arrive during boot. The join machine (wifiLoop)
+  // starts after this and keeps its hands off while Improv joins or scans.
   usbPump(1000);
-  if (!usbWifiBusy()) {
-    wifiBootConnect();
-    gWifiBootTried = true;
-    gWifiLastTryMs = millis();
-    usbPoll();
-  }
 
   channelsPrime();
   LOGLN("GPIO: kinds from console channels[] (defaults: boot push button, d0-d2 toggle switch, d3-d5 unused)");
@@ -120,21 +118,12 @@ void loop() {
   hueWorkerPublishCreds();
   channelsPoll(now);
   const bool sta = ledPoll(now);
+  // Which network, when to scan, move or restart: wifi_join.h (after channelsPoll, so an input
+  // edge stops a scan in the same pass).
+  wifiLoop(now, usbWifiBusy());
 
   if (!sta) {
-    if (gWifiWasUp) {
-      gWifiWasUp = false;
-    }
-    if (!gWifiBootTried && !usbWifiBusy()) {
-      wifiBootConnect();
-      gWifiBootTried = true;
-      gWifiLastTryMs = now;
-    }
-    if (gWifiHaveCreds && !usbWifiBusy() && (now - gWifiLastTryMs >= 10000UL)) {
-      gWifiLastTryMs = now;
-      LOGLN("WiFi retry");
-      wifiRetryStored();
-    }
+    gWifiWasUp = false;
     return;
   }
 
