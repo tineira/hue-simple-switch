@@ -82,9 +82,16 @@ inline volatile uint32_t gWifiDiscCount = 0;
 inline volatile uint32_t gWifiDiscAt = 0;
 inline uint32_t gWifiDiscSeen = 0;
 inline uint32_t gWifiAttemptAt = 0;
-inline bool gWifiEraseRolePending = false;
+inline bool gWifiErasePending = false;
+inline uint32_t gWifiEraseGen = 0;
 inline uint8_t gWifiEraseRole = 0;
-inline char gWifiEraseId[9] = "";
+inline bool gWifiEraseDropped = false;
+inline char gWifiEraseExcept[9] = "";
+// The attempt in progress: a join counts only with an IP obtained after it started (never the
+// old link), and a begin() that failed at once is a failed attempt.
+inline volatile uint32_t gWifiGotIpCount = 0;
+inline uint32_t gWifiGotIpBase = 0;
+inline bool gWifiBeginFailed = false;
 RTC_NOINIT_ATTR static uint32_t gWifiOutageRestart;
 
 inline void wifiLock() { xSemaphoreTake(gWifiMux, portMAX_DELAY); }
@@ -194,23 +201,28 @@ inline void wifiLogNvsStats(const char *when) {
 
 // --- the driver's copy ---
 
-inline void wifiEraseDriverCopy() {
+// true: nothing left in the driver's namespace.
+inline bool wifiEraseDriverCopy() {
   nvs_handle_t h;
   if (nvs_open(kWifiDriverNs, NVS_READONLY, &h) != ESP_OK) {
-    return;  // nothing stored
+    return true;  // nothing stored
   }
   size_t used = 0;
   nvs_get_used_entry_count(h, &used);
   nvs_close(h);
   if (used == 0) {
-    return;
+    return true;
   }
-  if (nvs_open(kWifiDriverNs, NVS_READWRITE, &h) == ESP_OK) {
-    const esp_err_t e = nvs_erase_all(h);
-    nvs_commit(h);
-    nvs_close(h);
-    LOG("wifi: driver's copy erased (%u entries, %d)\n", static_cast<unsigned>(used), static_cast<int>(e));
+  if (nvs_open(kWifiDriverNs, NVS_READWRITE, &h) != ESP_OK) {
+    return false;
   }
+  esp_err_t e = nvs_erase_all(h);
+  if (e == ESP_OK) {
+    e = nvs_commit(h);
+  }
+  nvs_close(h);
+  LOG("wifi: driver's copy erased (%u entries, %d)\n", static_cast<unsigned>(used), static_cast<int>(e));
+  return e == ESP_OK;
 }
 
 // After the first 200/204 poll of a new image (ota.h, console task).
@@ -393,14 +405,21 @@ inline void wifiPrimarySsid(char out[33]) {
   wifiUnlock();
 }
 
-// HUECLR: every credential, nrev, the counter and the key; the driver's copy; the connection.
-inline void wifiForgetAll() {
-  wifiLock();
+inline bool wifiClearNs() {
   Preferences p;
-  if (p.begin(kWifiNs, false)) {
-    p.clear();
-    p.end();
+  if (!p.begin(kWifiNs, false)) {
+    return false;
   }
+  const bool ok = p.clear();
+  p.end();
+  return ok;
+}
+
+// HUECLR: every credential, nrev, the counter and the key; the driver's copy; the connection.
+// false: an NVS erase failed twice (HUEERR nvs); RAM is cleared either way.
+inline bool wifiForgetAll() {
+  wifiLock();
+  const bool cleared = wifiClearNs() || wifiClearNs();
   wifiListClear(gWifiList);
   wifiWipe(gWifiSk, sizeof(gWifiSk));
   memset(gWifiPk, 0, sizeof(gWifiPk));
@@ -409,7 +428,7 @@ inline void wifiForgetAll() {
   gWifiDriverErasePending = false;
   gWifiGen++;
   wifiUnlock();
-  wifiEraseDriverCopy();
+  const bool driver = wifiEraseDriverCopy() || wifiEraseDriverCopy();
   gWifiNetError[0] = 0;
   gWifiRejectedRev = 0;
   wifiSetOnId("");
@@ -418,7 +437,9 @@ inline void wifiForgetAll() {
     WiFi.scanDelete();
     gWifiScanActive = false;
   }
-  WiFi.disconnect(false, false);
+  // eraseap: blank the driver's RAM config too (storage is RAM: nothing reaches flash).
+  WiFi.disconnect(false, true);
+  return cleared && driver;
 }
 
 // --- boot ---
@@ -431,6 +452,8 @@ inline void wifiOnDisconnected(arduino_event_id_t, arduino_event_info_t info) {
   gWifiDiscCount = gWifiDiscCount + 1;
 }
 
+inline void wifiOnGotIp(arduino_event_id_t, arduino_event_info_t) { gWifiGotIpCount = gWifiGotIpCount + 1; }
+
 // Setup, before the first usbPoll: nothing may touch the driver's config before the migration.
 inline void wifiBegin() {
   gWifiMux = xSemaphoreCreateMutex();
@@ -442,6 +465,7 @@ inline void wifiBegin() {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.onEvent(wifiOnDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent(wifiOnGotIp, ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
   esp_ota_img_states_t state;
   gWifiBootPending = esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
@@ -476,9 +500,8 @@ inline void wifiBegin() {
     }
   }
   wifiWipe(&cfg, sizeof(cfg));
-  // The register-before-poll rule is for Improv and HUENET. A board just updated has no key at the
-  // console yet (it gets no list), and its boot sync registers anyway: the first poll, which
-  // confirms the new image, does not wait for that register.
+  // The register-before-list rule is for Improv and HUENET. A board just updated has no key at
+  // the console yet (it gets no list), and its boot sync registers anyway.
   gWifiRegisteredWrites = gWifiUsbWrites;
   // Blank the driver's RAM config: every join sets its own.
   memset(&cfg, 0, sizeof(cfg));
@@ -577,20 +600,29 @@ inline void wifiCollectScan(uint32_t now) {
   gWifiJoin.onScanDone(aps, na, true, now);
 }
 
+// The erase the join machine decided after a join, carried out once the lock is free. It carries
+// the list generation it was decided under: a list changed meanwhile drops it (the next join
+// decides again).
 inline void wifiTryEraseKept() {
-  if (!gWifiEraseRolePending && !gWifiEraseId[0]) {
+  if (!gWifiErasePending) {
     return;
   }
   if (xSemaphoreTake(gWifiMux, 0) != pdTRUE) {
-    return;  // an apply is writing: next pass
+    return;  // an apply or a USB write is writing: next pass
+  }
+  gWifiErasePending = false;
+  if (gWifiGen != gWifiEraseGen) {
+    wifiUnlock();
+    LOGLN("wifi: list changed, kept-credential erase dropped");
+    return;
   }
   WifiNvsStore st;
   bool ok = st.begin();
-  if (ok && gWifiEraseRolePending) {
-    ok = wifiEraseKept(gWifiList, gWifiEraseRole, nullptr, st);
+  if (ok && gWifiEraseRole) {
+    ok = wifiEraseKept(gWifiList, gWifiEraseRole, st);
   }
-  if (ok && gWifiEraseId[0]) {
-    ok = wifiEraseKept(gWifiList, 0, gWifiEraseId, st);
+  if (ok && gWifiEraseDropped) {
+    ok = wifiEraseDroppedNoSameRole(gWifiList, gWifiEraseExcept, st);
   }
   st.end();
   if (!ok) {
@@ -599,8 +631,6 @@ inline void wifiTryEraseKept() {
   gWifiGen++;
   wifiUnlock();
   LOG("wifi: kept credentials erased (%s)\n", ok ? "ok" : "failed");
-  gWifiEraseRolePending = false;
-  gWifiEraseId[0] = 0;
 }
 
 inline void wifiDoJoin(const WifiAct &a) {
@@ -618,23 +648,32 @@ inline void wifiDoJoin(const WifiAct &a) {
     found = true;
   }
   wifiUnlock();
+  gWifiGotIpBase = gWifiGotIpCount;
+  gWifiDiscSeen = gWifiDiscCount;
+  gWifiAttemptAt = millis();
+  wifiSetOnId("");
   if (!found) {
-    return;  // gone meanwhile: the attempt times out and the machine moves on
+    gWifiBeginFailed = true;  // gone meanwhile: the machine moves on
+    return;
   }
   LOG("wifi: join %s (%s) %s rssi %d: %s\n", reinterpret_cast<const char *>(ssid), wifiRoleName(a.role), a.id,
       a.haveAp ? a.rssi : 0, a.why ? a.why : "");
-  wifiSetOnId("");
-  if (WiFi.status() == WL_CONNECTED) {
-    WiFi.disconnect(false, false);
+  // Leave the old network first; if it is still up, this attempt fails (never credited to it).
+  if (WiFi.status() == WL_CONNECTED && (!WiFi.disconnect(false, false) || WiFi.status() == WL_CONNECTED)) {
+    wifiWipe(pass, sizeof(pass));
+    gWifiBeginFailed = true;
+    return;
   }
-  gWifiDiscSeen = gWifiDiscCount;
-  gWifiAttemptAt = millis();
+  wl_status_t st;
   if (a.haveAp) {
-    WiFi.begin(reinterpret_cast<const char *>(ssid), pass, a.channel, a.bssid, true);
+    st = WiFi.begin(reinterpret_cast<const char *>(ssid), pass, a.channel, a.bssid, true);
   } else {
-    WiFi.begin(reinterpret_cast<const char *>(ssid), pass);
+    st = WiFi.begin(reinterpret_cast<const char *>(ssid), pass);
   }
   wifiWipe(pass, sizeof(pass));
+  if (st == WL_CONNECT_FAILED) {
+    gWifiBeginFailed = true;
+  }
 }
 
 inline void wifiRestartDriver() {
@@ -663,6 +702,9 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
   memset(&in, 0, sizeof(in));
   in.now = now;
   in.connected = WiFi.status() == WL_CONNECTED;
+  if (gWifiJoin.state() == WifiJoin::ST_ATTEMPT && gWifiGotIpCount == gWifiGotIpBase) {
+    in.connected = false;  // up, but not from this attempt's own IP yet
+  }
   if (in.connected) {
     const int32_t rssi = WiFi.RSSI();
     in.rssi = static_cast<int8_t>(rssi < -127 ? -127 : rssi > 0 ? 0 : rssi);
@@ -679,6 +721,10 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
   if (disc != gWifiDiscSeen) {
     gWifiDiscSeen = disc;
     in.joinFailed = static_cast<int32_t>(gWifiDiscAt - gWifiAttemptAt) >= 500;
+  }
+  if (gWifiBeginFailed) {
+    gWifiBeginFailed = false;
+    in.joinFailed = true;
   }
   const WifiAct a = gWifiJoin.step(in);
   switch (a.kind) {
@@ -713,12 +759,12 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
       gWifiOutageRestart = 0;
       LOG("wifi: on %s (%s) rssi %d\n", a.id, wifiRoleName(a.role), a.rssi);
       break;
-    case WJA_ERASE_KEPT_ROLE:
-      gWifiEraseRolePending = true;
+    case WJA_ERASE_KEPT:
+      gWifiErasePending = true;
+      gWifiEraseGen = gWifiCandGen;  // the list the machine decided on
       gWifiEraseRole = a.role;
-      break;
-    case WJA_ERASE_KEPT_ID:
-      snprintf(gWifiEraseId, sizeof(gWifiEraseId), "%s", a.id);
+      gWifiEraseDropped = a.dropped;
+      snprintf(gWifiEraseExcept, sizeof(gWifiEraseExcept), "%s", a.id);
       break;
     case WJA_DRIVER_RESTART:
       LOG("wifi: restart the Wi-Fi driver (%s)\n", a.why);
@@ -820,6 +866,12 @@ inline void wifiApplyPending(uint32_t epoch) {
   }
   gWifiNetPending = false;
   WifiNetList &nl = gWifiNet;
+  // A USB write the console has not registered yet: a list now could be built without the new
+  // `u` id. Ignore it (no net_error); polls go on, and the list comes again after the register.
+  if (gWifiUsbWrites != gWifiRegisteredWrites) {
+    LOGLN("wifi: list ignored until the USB write is registered");
+    return;
+  }
   if (nl.revOk && nl.rev == gWifiRejectedRev) {
     return;  // rejected before: wait for a list with another rev
   }
@@ -832,6 +884,11 @@ inline void wifiApplyPending(uint32_t epoch) {
   gWifiScratch = gWifiList;
   const bool keyOk = gWifiKeyOk || wifiKeyEnsureLocked();
   wifiUnlock();
+  if (!keyOk) {
+    wifiListClear(gWifiScratch);
+    LOGLN("wifi: no key, list retried at the next poll");
+    return;  // a local fault, not the list's: no net_error
+  }
   WifiApplyResult r = wifiCheckNetworks(gWifiScratch, nl);
   gWifiOpened.wipe();
   if (r.err == WIFI_APPLY_OK) {
@@ -844,7 +901,7 @@ inline void wifiApplyPending(uint32_t epoch) {
       }
       const uint8_t k = gWifiOpened.n;
       size_t pl = 0;
-      if (!keyOk || !wifiSealOpen(kWifiCrypto, it.sealed, it.sealedLen, mac, it.role, it.ssid, it.ssidLen, gWifiSk,
+      if (!wifiSealOpen(kWifiCrypto, it.sealed, it.sealedLen, mac, it.role, it.ssid, it.ssidLen, gWifiSk,
                                   gWifiPk, gWifiOpened.pass[k], &pl)) {
         r.err = WIFI_APPLY_OPEN;
         snprintf(r.errId, sizeof(r.errId), "%s", it.id);
@@ -856,7 +913,9 @@ inline void wifiApplyPending(uint32_t epoch) {
     }
   }
   wifiListClear(gWifiScratch);
+  bool locked = false;
   if (r.err == WIFI_APPLY_OK) {
+    locked = true;
     // Apply under the lock, checked again against the live list (a USB write may have come).
     char on[9];
     wifiGetOnId(on);
@@ -890,6 +949,12 @@ inline void wifiApplyPending(uint32_t epoch) {
     LOGLN("wifi: list apply: NVS write failed, next poll retries");
     return;
   }
+  if (locked) {
+    // The list passed the check and opened against the copy, and fails only against the live
+    // list: a USB write came in between. A local race, not the list's fault: retry, no net_error.
+    LOGLN("wifi: list changed under the apply, next poll retries");
+    return;
+  }
   if (gNvsEpoch != epoch) {
     return;  // HUECLR meanwhile: nothing to report
   }
@@ -898,7 +963,8 @@ inline void wifiApplyPending(uint32_t epoch) {
   LOG("wifi: list rev %u rejected: %s\n", static_cast<unsigned>(nl.rev), gWifiNetError);
 }
 
-// A USB write since the last register: register again before the next poll.
+// A USB write since the last register: register again at the next sync (the poll goes on, its
+// `networks` is ignored until then).
 inline bool wifiNeedsRegister() { return gWifiUsbWrites != gWifiRegisteredWrites; }
 
 #if SERIAL_DEBUG

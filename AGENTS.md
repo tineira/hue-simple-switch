@@ -7,7 +7,7 @@ Wi-Fi wall switch firmware for Seeed XIAO ESP32-C6. Calls the Philips Hue local 
 This firmware is one of several switches for one console. The console repo [`hue-switch-console`](https://github.com/tineira/hue-switch-console) owns the contract. Local checkout paths on the maintainer's machine are in `AGENTS.local.md` (gitignored) when it exists; read it to find the sibling repos.
 
 - `docs/device-api.md`: endpoints, auth, payloads, error codes. Authoritative.
-- `docs/usb-protocol.md`: the USB side (Improv, `HUESET`, `HUEGET`, `HUEPAIR`, `HUECLR`, `HUEBOOT`), the NVS the console writes, flashing. `usb.h` implements it.
+- `docs/usb-protocol.md`: the USB side (Improv, `HUESET`, `HUEGET`, `HUEPAIR`, `HUECLR`, `HUEBOOT`, `HUEPUB`, `HUENET`), the NVS the console writes, flashing. `usb.h` implements it.
 - `docs/definitions.md`: product model (recipes, channels, pages).
 - `docs/changelog.md`: the console's own release notes. This firmware's notes live in this repo's `CHANGELOG.md`.
 - `CHANGELOG.md` (this repo): the release notes CI uploads. A bullet that starts with `Important: ` is shown first on the console's Setup before an update; use it only for something the person must know or do around the update (console `README.md`, "Firmware release pipeline").
@@ -41,7 +41,7 @@ This sketch lives in the Arduino IDE sketchbook (`arduino-cli config get directo
 
 ## Secrets
 
-- `config.h` (gitignored) holds only `SERIAL_DEBUG`. No Wi-Fi, console URL, or token is compiled in, in dev or product. Wi-Fi is Arduino STA (Improv), token/url are NVS `console` (`HUESET`), both written by the console over USB. Uploads do not erase NVS, so a board provisioned once keeps them across dev flashes.
+- `config.h` (gitignored) holds only `SERIAL_DEBUG`. No Wi-Fi, console URL, or token is compiled in, in dev or product. Wi-Fi networks are NVS `wifi` (since 0.9.0: Improv for the primary, `HUENET` for the secondary and backup over USB, sealed changes from the console poll; the Wi-Fi driver keeps no copy), token/url are NVS `console` (`HUESET`). Uploads do not erase NVS, so a board provisioned once keeps them across dev flashes.
 - Bridge IP, Hue application key, and recipes are not in `config.h`. Discover / pair / NVS / console poll.
 - `config.example.h` is the template that is committed.
 - Never put SSID, passwords, or Hue keys in the `.ino` or in git.
@@ -77,7 +77,7 @@ Changelog: when `FIRMWARE_VERSION` changes, add a `### X.Y.Z — YYYY-MM-DD` hea
 
 - `product`: always `"simple"` on `POST /api/device/register` (plus GPIO `channels[]`, `source: xiao`)
 - Channels: `boot` GPIO9 momentary (short = recipe, hold 3 s = Hue re-pair); `d0`–`d5` GPIO 0/1/2/21/22/23 (since 0.5.0; older firmware has `d0`–`d2`). The console picks each kind; on the old payload (no `channels[]`) `d0`–`d2` default to maintained (`on` / `off` / `double_click`) and `d3`–`d5` do nothing. At most 7 channels and 21 recipes (`kMaxRecipes`)
-- USB commands (ASCII lines, besides Improv): `HUESET`, `HUEGET`, `HUEPAIR`, `HUECLR`, `HUEBOOT` (answers `HUEOK boot`, then restarts into the ROM bootloader so Devices can flash without the BOOT button; RESET is still pressed once after the write). Anything else answers `HUEERR unknown`. Contract: the console's `docs/usb-protocol.md`
+- USB commands (ASCII lines of at most 320 bytes, besides Improv; a longer line answers `HUEERR long`): `HUESET`, `HUEGET`, `HUEPAIR`, `HUECLR`, `HUEPUB` (the Wi-Fi public key, since 0.9.0), `HUENET` (the secondary or backup network, since 0.9.0), `HUEBOOT` (answers `HUEOK boot`, then restarts into the ROM bootloader so Devices can flash without the BOOT button; RESET is still pressed once after the write). Anything else answers `HUEERR unknown`. Contract: the console's `docs/usb-protocol.md`
 - Console: URL + token from NVS `console` (`HUESET` over USB). Register + `GET /api/device/config`. Poll at boot, then as often as the console says (`X-Poll-Sec`, clamped 30 s to 1 h); without it, ~1 min if no recipes and 1 h if any (console `docs/device-api.md`, `X-Poll-Sec`). GPIO loop never waits on that HTTP (console FreeRTOS task)
 - Hue gestures: the GPIO loop only posts (channel, event); the Hue worker task (`hue_worker.h`) looks up the recipe and calls the Bridge. One short queue per channel, served round-robin; queue rules are in that file's header
 - Update over Wi-Fi (since 0.6.0; wire: console `docs/device-api.md`, design history: console `docs/archive/specs/ota.md`): every poll sends `firmware=`, and `ota_error=` once after a failed attempt. `ota` in any `200` (read before the rev check) is applied from that poll only (`ota.h`): download after the poll's connection closes (sequential, never beside a second console TLS session), stream into the inactive slot with sha256, check size and hash before `Update.end()`, never erase NVS. `verifyRollbackLater()` returns true; the image confirms itself after the first `200`/`204`. NVS `ota` (firmware-owned): `try` marks an install until it confirms, so a rollback reports `boot` once; `dl` marks a download in progress, so one cut off by a restart reports `size` at the next boot (since 0.6.1)

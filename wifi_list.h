@@ -369,16 +369,17 @@ struct WifiOpener {
 };
 
 // Which of two kept candidates of one role survives (higher wins): the one the switch is on now,
-// then the role's current credential just dropped (it worked most recently), then one already
-// kept, then a `next` just dropped (never joined).
+// then one already kept (it was kept because it had been in use), then the role's current just
+// dropped, then a `next` just dropped (never joined). A credential that never joined never wins
+// over one that did, unless it is the one in use.
 inline int wifiKeptRank(const WifiCred &c, bool wasKept, const char *onId) {
   if (onId && onId[0] && strcmp(c.id, onId) == 0) {
     return 3;
   }
-  if (!wasKept && !c.next) {
+  if (wasKept) {
     return 2;
   }
-  return wasKept ? 1 : 0;
+  return c.next ? 0 : 1;
 }
 
 // Steps 2–5. held is the switch's list; on success it becomes the new list (nrev = in.rev).
@@ -440,13 +441,15 @@ inline WifiApplyResult wifiApplyNetworks(WifiList &held, const WifiNetList &in, 
       continue;
     }
     const bool home = d.role == WIFI_ROLE_PRIMARY || d.role == WIFI_ROLE_SECONDARY;
+    // A home role still listed: erased once the switch is on a listed one of it (never after the
+    // backup). A backup or a removed role: with kEraseDroppedWithoutSameRole erased at once unless
+    // the switch is on it, then after its next successful join elsewhere (the join machine,
+    // wifiEraseDroppedNoSameRole); without it, kept.
     const bool on = onId && onId[0] && strcmp(d.id, onId) == 0;
     if (home && listedRole[d.role]) {
       keep[i] = !onListedRole[d.role];
-    } else if (kEraseDroppedWithoutSameRole) {
-      keep[i] = on;  // erased when the switch leaves it
     } else {
-      keep[i] = true;
+      keep[i] = kEraseDroppedWithoutSameRole ? on : true;
     }
     eraseNow[i] = !keep[i];
   }
@@ -563,7 +566,9 @@ inline WifiUsbErr wifiUsbWrite(WifiList &l, uint8_t role, const uint8_t *ssid, s
       return WIFI_USB_NVS;
     }
     const uint32_t counter = l.last + 1;
-    // The counter first: a value is never reused, even if the credential write fails.
+    // The writes that can fail come first, so a failure leaves the previous credentials as they
+    // were: the counter (a value is never reused, even if the next write fails), the new
+    // credential, then nrev = 0.
     if (!store.putLast(counter)) {
       return WIFI_USB_NVS;
     }
@@ -574,18 +579,23 @@ inline WifiUsbErr wifiUsbWrite(WifiList &l, uint8_t role, const uint8_t *ssid, s
     memcpy(c.ssid, ssid, ssidLen);
     c.passLen = static_cast<uint8_t>(passLen);
     memcpy(c.pass, pass, passLen);
-    if (!store.putCred(c)) {
+    const bool wrote = store.putCred(c) && store.putNrev(0);
+    if (!wrote) {
       wifiWipe(&c, sizeof(c));
-      return WIFI_USB_NVS;
+      return WIFI_USB_NVS;  // the caller reloads: the new blob may be in NVS, the old ones are
     }
+    l.nrev = 0;
   }
-  // Erase the role's previous credentials.
+  // Then erase the role's previous credentials. A failed erase leaves that one stored and in RAM
+  // (the join logic accepts extra credentials); RAM always matches NVS.
+  bool erased = true;
   for (uint8_t i = 0; i < l.n;) {
     const WifiCred &o = l.c[i];
     if (o.role == role && (!o.kept || joined)) {
       if (!store.eraseCred(o.id)) {
-        wifiWipe(&c, sizeof(c));
-        return WIFI_USB_NVS;
+        erased = false;
+        i++;
+        continue;
       }
       l.c[i] = l.c[l.n - 1];
       wifiWipe(&l.c[l.n - 1], sizeof(WifiCred));
@@ -601,21 +611,58 @@ inline WifiUsbErr wifiUsbWrite(WifiList &l, uint8_t role, const uint8_t *ssid, s
     if (newId) {
       snprintf(newId, 9, "%s", c.id);
     }
+    wifiWipe(&c, sizeof(c));
+    return WIFI_USB_OK;
   }
-  wifiWipe(&c, sizeof(c));
-  if (!store.putNrev(0)) {
+  // Removing a role: nrev = 0 once its credentials are gone.
+  if (!erased || !store.putNrev(0)) {
     return WIFI_USB_NVS;
   }
   l.nrev = 0;
   return WIFI_USB_OK;
 }
 
-// Erases the kept credentials of a role (the switch joined a listed one of that role), or one id.
-inline bool wifiEraseKept(WifiList &l, uint8_t role, const char *id, WifiStore &store) {
+// Erases the kept credentials of a role (the switch joined a listed one of that role).
+inline bool wifiEraseKept(WifiList &l, uint8_t role, WifiStore &store) {
   for (uint8_t i = 0; i < l.n;) {
     const WifiCred &o = l.c[i];
-    const bool match = o.kept && (id ? strcmp(o.id, id) == 0 : o.role == role);
-    if (match) {
+    if (o.kept && o.role == role) {
+      if (!store.eraseCred(o.id)) {
+        return false;
+      }
+      l.c[i] = l.c[l.n - 1];
+      wifiWipe(&l.c[l.n - 1], sizeof(WifiCred));
+      l.n--;
+      continue;
+    }
+    i++;
+  }
+  return true;
+}
+
+// kEraseDroppedWithoutSameRole: a kept credential that is a backup, or whose role has no listed
+// credential at all. Never a kept home credential whose role is still listed.
+inline bool wifiDroppedNoSameRole(const WifiList &l, const WifiCred &o) {
+  if (!o.kept) {
+    return false;
+  }
+  if (o.role == WIFI_ROLE_BACKUP) {
+    return true;
+  }
+  for (uint8_t i = 0; i < l.n; i++) {
+    if (!l.c[i].kept && l.c[i].role == o.role) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// After a successful join (kEraseDroppedWithoutSameRole only): erases those kept credentials,
+// except onId, the one the switch is on now.
+inline bool wifiEraseDroppedNoSameRole(WifiList &l, const char *onId, WifiStore &store) {
+  for (uint8_t i = 0; i < l.n;) {
+    const WifiCred &o = l.c[i];
+    if (wifiDroppedNoSameRole(l, o) && !(onId && strcmp(o.id, onId) == 0)) {
       if (!store.eraseCred(o.id)) {
         return false;
       }

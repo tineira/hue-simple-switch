@@ -2,7 +2,7 @@
 
 // Home Wi-Fi networks: which credential to join, when to scan, when to move and when to restart,
 // as a state machine driven by a clock value, the link state and scan results. No device
-// includes: test/host drives it with a stub clock; home_home_wifi.h runs its actions on the board.
+// includes: test/host drives it with a stub clock; home_wifi.h runs its actions on the board.
 // Rules: console docs/device-api.md and contract #101, "Joining and staying connected"; design
 // TIN-1526, "Firmware rules the review added". Values: wifi_cfg.h.
 //
@@ -20,6 +20,10 @@
 //   backup at once and backs that SSID off (kWifiBackoffFirstMs doubling to kWifiBackoffMaxMs)
 //   until the list changes.
 // - Any input stops a scan that runs while connected.
+// - After every successful join (never on leaving a network, so the switch can always go back):
+//   the kept credentials of a home role it joined a listed credential of, and, with
+//   kEraseDroppedWithoutSameRole, a kept backup or removed-role credential it is not on
+//   (WJA_ERASE_KEPT, carried out by home_wifi.h).
 // - Without any network: restart the Wi-Fi driver every kWifiDriverRestartMs, and the chip once
 //   per outage after kWifiChipRestartMs, never while an update waits for its confirmation.
 
@@ -64,8 +68,9 @@ enum WifiActKind {
   WJA_JOIN,            // join id (at bssid/channel when haveAp), leaving the current network first
   WJA_JOIN_FAILED,     // the attempt at id failed (log only)
   WJA_JOINED,          // now on id (log; persist "not in an outage")
-  WJA_ERASE_KEPT_ROLE, // erase the kept credentials of role (joined a listed one of that role)
-  WJA_ERASE_KEPT_ID,   // erase kept credential id (left it; kEraseDroppedWithoutSameRole)
+  WJA_ERASE_KEPT,      // after a join: erase the kept credentials of `role` (a listed one of that
+                       // home role was joined; 0: none) and, if `dropped`, the kept backup and
+                       // removed-role credentials except `id` (kEraseDroppedWithoutSameRole)
   WJA_DRIVER_RESTART,  // stop and start the Wi-Fi driver
   WJA_CHIP_RESTART,    // persist "restarted for this outage", then restart the chip
 };
@@ -78,6 +83,7 @@ struct WifiAct {
   uint8_t bssid[6];
   uint8_t channel;
   int8_t rssi;
+  bool dropped;
   const char *why;
 };
 
@@ -132,6 +138,7 @@ class WifiJoin {
     curRole_ = i >= 0 ? cands_[i].role : static_cast<uint8_t>(WIFI_ROLE_PRIMARY);
     curKept_ = i >= 0 && cands_[i].kept;
     enterConnected(now);
+    afterJoinPending_ = true;  // checked at the next step, once the new list is loaded
   }
 
   // Scan results for the scan this machine asked for (ok = false: failed or stopped).
@@ -171,6 +178,15 @@ class WifiJoin {
         }
       }
       return a;
+    }
+    if (afterJoinPending_ && state_ == ST_CONNECTED) {
+      afterJoinPending_ = false;
+      const int i = find(curId_);
+      if (i >= 0) {
+        curRole_ = cands_[i].role;
+        curKept_ = cands_[i].kept;
+      }
+      pending_ = afterJoinErase();
     }
     if (pending_.kind != WJA_NONE) {
       a = pending_;
@@ -318,6 +334,7 @@ class WifiJoin {
   uint8_t nBackoff_;
   uint32_t hiddenAt_;  // on the backup: hidden home networks without a backoff are due then
   uint32_t leaveTry_;
+  bool afterJoinPending_;
   WifiAct pending_;
 
   static void copyId(char *dst, const char *src) {
@@ -541,14 +558,38 @@ class WifiJoin {
     }
   }
 
-  WifiAct leaveErase() {
-    if (kEraseDroppedWithoutSameRole && curKept_ && curId_[0]) {
-      WifiAct e = act(WJA_ERASE_KEPT_ID, "left a dropped credential");
-      copyId(e.id, curId_);
-      e.role = curRole_;
-      return e;
+  // After any successful join (never on leaving a network, so the switch can always go back):
+  // the kept credentials that may go now. Also covers one kept before a reboot (RAM forgets
+  // which credential the switch was on).
+  WifiAct afterJoinErase() const {
+    WifiAct e = act(WJA_ERASE_KEPT, "after a join");
+    copyId(e.id, curId_);
+    bool any = false;
+    for (uint8_t k = 0; k < nc_; k++) {
+      const WifiJoinCand &c = cands_[k];
+      if (!c.kept) {
+        continue;
+      }
+      if (isHome(curRole_) && !curKept_ && c.role == curRole_) {
+        e.role = curRole_;  // joined a listed credential of this home role
+        any = true;
+      }
+      if (kEraseDroppedWithoutSameRole && strcmp(c.id, curId_) != 0 &&
+          (c.role == WIFI_ROLE_BACKUP || !hasListed(c.role))) {
+        e.dropped = true;
+        any = true;
+      }
     }
-    return act(WJA_NONE, "");
+    return any ? e : act(WJA_NONE, "");
+  }
+
+  bool hasListed(uint8_t role) const {
+    for (uint8_t i = 0; i < nc_; i++) {
+      if (!cands_[i].kept && cands_[i].role == role) {
+        return true;
+      }
+    }
+    return false;
   }
 
   WifiAct stepAttempt(const WifiJoinIn &in) {
@@ -564,16 +605,7 @@ class WifiJoin {
       copyId(a.id, curId_);
       a.role = curRole_;
       a.rssi = in.rssi;
-      // Joined a listed home credential: the kept ones of that role may go now.
-      if (isHome(curRole_) && !curKept_) {
-        for (uint8_t k = 0; k < nc_; k++) {
-          if (cands_[k].kept && cands_[k].role == curRole_) {
-            pending_ = act(WJA_ERASE_KEPT_ROLE, "joined a listed credential of the role");
-            pending_.role = curRole_;
-            break;
-          }
-        }
-      }
+      pending_ = afterJoinErase();
       return a;
     }
     if (!in.joinFailed && now - attemptAt_ < kWifiJoinAttemptMs) {
@@ -607,12 +639,11 @@ class WifiJoin {
   WifiAct stepConnected(const WifiJoinIn &in) {
     const uint32_t now = in.now;
     if (!in.connected) {
-      const WifiAct erase = leaveErase();
       lost(now);  // from the backup, home was already down: its clock keeps running
       curId_[0] = 0;
       state_ = ST_START;
       scan_ = SC_NONE;
-      return erase;
+      return act(WJA_NONE, "");
     }
     if (scan_ != SC_NONE && now - scanStartedAt_ >= kWifiScanTimeoutMs) {
       scan_ = SC_NONE;
@@ -675,7 +706,6 @@ class WifiJoin {
     if (pick < 0) {
       return act(WJA_NONE, "");
     }
-    const WifiAct erase = leaveErase();
     nOrder_ = 0;
     pos_ = 0;
     push(cands_[pick], pickAp, "stronger by 10 dB");
@@ -684,12 +714,7 @@ class WifiJoin {
     homeDownSince_ = in.now;
     leaving(in.now);
     pos_ = 1;
-    WifiAct j = joinAct(order_[0], cands_[pick], in.now);
-    if (erase.kind != WJA_NONE) {
-      pending_ = j;
-      return erase;
-    }
-    return j;
+    return joinAct(order_[0], cands_[pick], in.now);
   }
 
   WifiAct leaveBackupDecision(const WifiJoinIn &in) {
@@ -740,16 +765,10 @@ class WifiJoin {
         push(o, bestAp(o), "kept, last resort");
       }
     }
-    const WifiAct erase = leaveErase();
     copyId(backupId_, curId_);
     purpose_ = P_LEAVE_BACKUP;
     leaving(now);
-    WifiAct j = nextAttempt(now);
-    if (erase.kind != WJA_NONE) {
-      pending_ = j;
-      return erase;
-    }
-    return j;
+    return nextAttempt(now);
   }
 
   WifiAct restarts(const WifiJoinIn &in) {

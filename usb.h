@@ -164,13 +164,13 @@ inline void usbImprovWipe() {
 }
 
 // HUECLR: the credentials and the key (home_wifi.h), and any Improv in progress.
-inline void usbForgetWifi() {
+inline bool usbForgetWifi() {
   gImprovConnecting = false;
   gImprovScanPending = false;
   gImprovScanStarted = false;
   gImprovScanDefer = false;
   usbImprovWipe();
-  wifiForgetAll();
+  return wifiForgetAll();
 }
 
 inline void usbHandleWifiSettings(const uint8_t *data, uint8_t dataLen) {
@@ -241,8 +241,8 @@ inline void usbStartScan() {
   usbSendState();
 }
 
-// Start the async scan. STA may be in WiFi.begin() since boot: the attempt
-// must be cut (without erasing NVS) or scanNetworks keeps failing.
+// Start the async scan. The join machine may be mid-attempt: it is cut (nothing is stored, the
+// driver keeps no copy) or scanNetworks keeps failing. The machine holds off while Improv scans.
 inline void usbKickScan() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -523,11 +523,12 @@ inline void usbHandleHueclr() {
   gNvsEpoch++;
   gNeedConsoleSync = false;
   huePairStop();
-  usbForgetWifi();
+  const bool wifiCleared = usbForgetWifi();
   consoleForgetSaved();
   hueForgetSaved();
   recipesWipe();
-  usbReplyLine("HUEOK clear");
+  // The Wi-Fi namespace or the driver's copy could not be erased (tried twice).
+  usbReplyLine(wifiCleared ? "HUEOK clear" : "HUEERR nvs");
 }
 
 // HUEPUB: the Wi-Fi public key, created first if there is none (also right after HUECLR).
@@ -663,6 +664,7 @@ inline void usbFeed(uint8_t b) {
       }
       if (gUsbImprovLen == need) {
         usbHandleImprovPacket();
+        wifiWipe(gUsbImprov, sizeof(gUsbImprov));  // it may have carried a password
         gUsbParse = USB_IDLE;
         gUsbImprovLen = 0;
       }
@@ -687,6 +689,7 @@ inline void usbFeed(uint8_t b) {
 
 inline void usbPoll() {
   if (gUsbParse == USB_IMPROV && gUsbImprovLen > 0 && (millis() - gUsbImprovMs) > kImprovByteMs) {
+    wifiWipe(gUsbImprov, sizeof(gUsbImprov));
     gUsbParse = USB_IDLE;
     gUsbImprovLen = 0;
   }

@@ -31,8 +31,13 @@ static const uint8_t kWifiMaxCreds = kWifiMaxListed + kWifiMaxKept;
 static const uint8_t kWifiMaxItems = 8;  // items accepted in a `networks` list before it is rejected
 static const uint32_t kWifiMaxCounter = 9999999UL;  // `u` ids stop at u9999999 (8 characters)
 
-// Erase rule for a dropped `backup` and for a credential of a role the list no longer has (docs-fix
-// P2-2, parked for Tomas). false: keep it, marked dropped, until the switch joins a listed
-// credential of the same home role (so a dropped backup is never erased). true: erase it at once,
-// or when the switch leaves it if it is on it.
-static const bool kEraseDroppedWithoutSameRole = false;
+// Erase rule for a dropped `backup` and for a dropped credential of a role the list no longer has
+// at all (docs: "decided per firmware release"; Tomas, 2026-12-08: erase it). true: erased at once
+// when the list drops it, unless the switch is on it; then after the switch's next successful join
+// to another credential (never on leaving it, so it can always go back). false: kept for good.
+// A dropped home credential whose role is still listed follows the same-role rule either way.
+// The host tests build with both values (WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE).
+#ifndef WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE
+#define WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE 1
+#endif
+static const bool kEraseDroppedWithoutSameRole = WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE != 0;

@@ -627,9 +627,10 @@ static void testApplyOrder() {
     } else {
       CHECK(r2.err == WIFI_APPLY_OK && after.nrev == 7);
     }
+    // A *listed* primary (current or next, not a kept one) survives every cut.
     bool primary = false;
     for (uint8_t i = 0; i < after.n; i++) {
-      primary = primary || after.c[i].role == WIFI_ROLE_PRIMARY;
+      primary = primary || (after.c[i].role == WIFI_ROLE_PRIMARY && !after.c[i].kept);
     }
     CHECK(primary);
     // Applying the same list again from the cut state converges.
@@ -647,6 +648,17 @@ static void testApplyOrder() {
   }
 }
 
+static int keptCount(const WifiList &l) {
+  int k = 0;
+  for (uint8_t i = 0; i < l.n; i++) k += l.c[i].kept;
+  return k;
+}
+
+static bool isKept(const WifiList &l, const char *id) {
+  const int i = wifiListFind(l, id);
+  return i >= 0 && l.c[i].kept;
+}
+
 static void testEraseRules() {
   SimStore st;
   WifiList l;
@@ -657,70 +669,108 @@ static void testEraseRules() {
   CHECK(wifiListFind(l, "u1") < 0 && l.n == 1);
   CHECK(st.ops.back() == "nrev 7" && st.ops[st.ops.size() - 2] == "erase u1");
 
-  // On the backup: joining backup never counts, the dropped primary is kept.
+  // New ids are written before anything is erased, nrev last.
+  seed(st, l, {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "old"), cred("c4", WIFI_ROLE_PRIMARY, true, "Casa", "new")},
+       6, 1);
+  CHECK(apply(l, nets(7, {item("c4", "primary", false, "Casa"), item("c9", "backup", false, "Phone", "pw:h")}), "c4", st)
+            .err == WIFI_APPLY_OK);
+  CHECK((st.ops == std::vector<std::string>{"put c9", "put c4", "erase u1", "nrev 7"}));
+
+  // On the backup: joining backup never counts, the dropped primary is kept (both values).
   seed(st, l,
        {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "old"), cred("c4", WIFI_ROLE_PRIMARY, true, "Casa", "new"),
         cred("u2", WIFI_ROLE_BACKUP, false, "Phone", "hot")},
        6, 2);
   CHECK(apply(l, nets(7, {item("c4", "primary", false, "Casa"), item("u2", "backup", false, "Phone")}), "u2", st)
             .err == WIFI_APPLY_OK);
-  CHECK(wifiListFind(l, "u1") >= 0 && l.c[wifiListFind(l, "u1")].kept);
-  // Joining c4 later erases it (wifiEraseKept, called by the join glue).
-  CHECK(wifiEraseKept(l, WIFI_ROLE_PRIMARY, nullptr, st));
+  CHECK(isKept(l, "u1"));
+  // ...and the dropped-without-same-role erase never takes it: its role is still listed.
+  CHECK(wifiEraseDroppedNoSameRole(l, "u2", st));
+  CHECK(isKept(l, "u1"));
+  // Joining c4 later erases it (wifiEraseKept, run by the join glue after the join).
+  CHECK(wifiEraseKept(l, WIFI_ROLE_PRIMARY, st));
   CHECK(wifiListFind(l, "u1") < 0 && st.blobs.count("u1") == 0);
 
-  // A dropped backup (replaced) is kept with kEraseDroppedWithoutSameRole = false.
+  // A replaced backup the switch is not on: erased at once (true) or kept (false).
   seed(st, l, {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_BACKUP, false, "Phone", "hot")},
        6, 2);
   CHECK(apply(l, nets(7, {item("u1", "primary", false, "Casa"), item("c9", "backup", false, "Phone2", "pw:h2")}), "u1",
               st)
             .err == WIFI_APPLY_OK);
-  CHECK(kEraseDroppedWithoutSameRole || (wifiListFind(l, "u2") >= 0 && l.c[wifiListFind(l, "u2")].kept));
-  // A removed role (secondary gone from the list): kept too, and only one kept per role.
+  if (kEraseDroppedWithoutSameRole) {
+    CHECK(wifiListFind(l, "u2") < 0 && st.blobs.count("u2") == 0);
+  } else {
+    CHECK(isKept(l, "u2"));
+  }
+  // A replaced backup the switch is on: kept either way (never erased under it).
+  seed(st, l, {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_BACKUP, false, "Phone", "hot")},
+       6, 2);
+  CHECK(apply(l, nets(7, {item("u1", "primary", false, "Casa"), item("c9", "backup", false, "Phone2", "pw:h2")}), "u2",
+              st)
+            .err == WIFI_APPLY_OK);
+  CHECK(isKept(l, "u2"));
+  // After the next join elsewhere it may go (the join glue calls this only with the value true).
+  CHECK(wifiEraseDroppedNoSameRole(l, "u1", st));
+  CHECK(wifiListFind(l, "u2") < 0);
+
+  // A removed role (secondary gone from the list).
   seed(st, l,
        {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u3", WIFI_ROLE_SECONDARY, false, "S", "s"),
         cred("c8", WIFI_ROLE_SECONDARY, true, "S2", "s2")},
        6, 3);
   CHECK(apply(l, nets(7, {item("u1", "primary", false, "Casa")}), "u1", st).err == WIFI_APPLY_OK);
-  if (!kEraseDroppedWithoutSameRole) {
-    CHECK(wifiListFind(l, "u3") >= 0 && l.c[wifiListFind(l, "u3")].kept);  // the current one wins
+  if (kEraseDroppedWithoutSameRole) {
+    CHECK(wifiListFind(l, "u3") < 0 && wifiListFind(l, "c8") < 0 && l.n == 1);
+  } else {
+    CHECK(isKept(l, "u3"));  // one per role: the current one wins over a never-joined next
     CHECK(wifiListFind(l, "c8") < 0);
   }
+
   // The one the switch is on wins over an older kept one.
   seed(st, l,
        {cred("c1", WIFI_ROLE_PRIMARY, false, "Casa", "b"), cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a", true)},
        6, 1);
   CHECK(apply(l, nets(7, {item("c2", "primary", false, "Casa", "pw:c")}), "u1", st).err == WIFI_APPLY_OK);
   CHECK(wifiListFind(l, "u1") >= 0 && wifiListFind(l, "c1") < 0);
+  // Not on either (offline): the older kept one stays, the just-dropped current goes.
+  seed(st, l,
+       {cred("c1", WIFI_ROLE_PRIMARY, false, "Casa", "b"), cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a", true)},
+       6, 1);
+  CHECK(apply(l, nets(7, {item("c2", "primary", false, "Casa", "pw:c")}), "", st).err == WIFI_APPLY_OK);
+  CHECK(isKept(l, "u1") && wifiListFind(l, "c1") < 0);
+
   // At most two kept in all (7 credentials): a third one goes, the backup first.
-  if (!kEraseDroppedWithoutSameRole) {
-    seed(st, l,
-         {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_SECONDARY, false, "Piso", "b"),
-          cred("u3", WIFI_ROLE_BACKUP, false, "Phone", "c")},
-         6, 3);
-    CHECK(apply(l, nets(7, {item("c1", "primary", false, "Casa2", "pw:x"), item("c2", "secondary", false, "Piso2", "pw:y"),
-                            item("c3", "backup", false, "Phone2", "pw:z")}),
-                "", st)
-              .err == WIFI_APPLY_OK);
-    int kept = 0;
-    for (uint8_t i = 0; i < l.n; i++) kept += l.c[i].kept;
-    CHECK(kept == 2 && l.n == 5);
-    CHECK(wifiListFind(l, "u3") < 0 && st.blobs.count("u3") == 0);
-    CHECK(wifiListFind(l, "u1") >= 0 && wifiListFind(l, "u2") >= 0);
-    // ...unless the switch is on the backup: then it stays, and a home one goes.
-    seed(st, l,
-         {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_SECONDARY, true, "Piso", "b"),
-          cred("u3", WIFI_ROLE_BACKUP, false, "Phone", "c")},
-         6, 3);
-    CHECK(apply(l, nets(7, {item("c1", "primary", false, "Casa2", "pw:x"), item("c2", "secondary", false, "Piso2", "pw:y"),
-                            item("c3", "backup", false, "Phone2", "pw:z")}),
-                "u3", st)
-              .err == WIFI_APPLY_OK);
-    CHECK(wifiListFind(l, "u3") >= 0 && wifiListFind(l, "u1") >= 0 && wifiListFind(l, "u2") < 0);
-  }
+  seed(st, l,
+       {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_SECONDARY, false, "Piso", "b"),
+        cred("u3", WIFI_ROLE_BACKUP, false, "Phone", "c")},
+       6, 3);
+  CHECK(apply(l, nets(7, {item("c1", "primary", false, "Casa2", "pw:x"), item("c2", "secondary", false, "Piso2", "pw:y"),
+                          item("c3", "backup", false, "Phone2", "pw:z")}),
+              "", st)
+            .err == WIFI_APPLY_OK);
+  CHECK(keptCount(l) == 2 && l.n == 5);
+  CHECK(wifiListFind(l, "u3") < 0 && st.blobs.count("u3") == 0);
+  CHECK(isKept(l, "u1") && isKept(l, "u2"));
+  // ...unless the switch is on the backup: then it stays, and a home one goes.
+  seed(st, l,
+       {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_SECONDARY, true, "Piso", "b"),
+        cred("u3", WIFI_ROLE_BACKUP, false, "Phone", "c")},
+       6, 3);
+  CHECK(apply(l, nets(7, {item("c1", "primary", false, "Casa2", "pw:x"), item("c2", "secondary", false, "Piso2", "pw:y"),
+                          item("c3", "backup", false, "Phone2", "pw:z")}),
+              "u3", st)
+            .err == WIFI_APPLY_OK);
+  CHECK(isKept(l, "u3") && isKept(l, "u1") && wifiListFind(l, "u2") < 0);
   // A kept id the console lists again becomes listed (unmarked).
   CHECK(apply(l, nets(8, {item("u1", "primary", false, "Casa")}), "u1", st).err == WIFI_APPLY_OK);
   CHECK(wifiListFind(l, "u1") >= 0 && !l.c[wifiListFind(l, "u1")].kept);
+}
+
+static size_t opIndex(const SimStore &st, const std::string &op) {
+  for (size_t i = 0; i < st.ops.size(); i++) {
+    if (st.ops[i].rfind(op, 0) == 0) return i;
+  }
+  return st.ops.size();
 }
 
 static void testUsbWrites() {
@@ -747,7 +797,9 @@ static void testUsbWrites() {
   CHECK_STR(id, "u3");
   CHECK(l.nrev == 0 && st.nrev == 0);
   CHECK(wifiListFind(l, "u1") < 0 && wifiListFind(l, "c3") < 0 && wifiListFind(l, "u2") >= 0);
-  CHECK(st.ops.back() == "nrev 0");
+  // Every write that can fail comes before the first erase.
+  CHECK(opIndex(st, "nrev 0") < opIndex(st, "erase") && opIndex(st, "put u3") < opIndex(st, "erase"));
+  CHECK(opIndex(st, "erase") < st.ops.size());
   // Removing a role takes no id; a later write never reuses one.
   CHECK(wifiUsbWrite(l, WIFI_ROLE_BACKUP, nullptr, 0, "", 0, false, st, id) == WIFI_USB_OK);
   CHECK(id[0] == 0 && wifiListFind(l, "u2") < 0 && l.last == 3);
@@ -758,6 +810,15 @@ static void testUsbWrites() {
   CHECK(wifiUsbWrite(l, WIFI_ROLE_SECONDARY, phone, 5, "h", 1, false, st, id) == WIFI_USB_OK);
   CHECK_STR(id, "u9999999");
   CHECK(wifiUsbWrite(l, WIFI_ROLE_SECONDARY, phone, 5, "h", 1, false, st, id) == WIFI_USB_NVS);
+  // A failed write (here nrev) keeps the previous credentials: nothing was erased.
+  for (int cut = 0; cut < 3; cut++) {
+    seed(st, l, {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("c2", WIFI_ROLE_PRIMARY, true, "Casa", "b")}, 4,
+         1);
+    st.failAfter = cut;
+    CHECK(wifiUsbWrite(l, WIFI_ROLE_PRIMARY, casa, 4, "n", 1, true, st, id) == WIFI_USB_NVS);
+    st.failAfter = -1;
+    CHECK(st.blobs.count("u1") == 1 && st.blobs.count("c2") == 1);
+  }
   // A HUENET write keeps the role's kept credential (it was not joined); Improv's erases it.
   seed(st, l,
        {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u5", WIFI_ROLE_SECONDARY, false, "S", "s", true)}, 4,
@@ -1226,15 +1287,27 @@ static void testJoinRestarts() {
   CHECK(!c.j.chipRestartUsed());
 }
 
+static const WifiAct *lastOf(const JoinSim &s, WifiActKind k) {
+  const WifiAct *found = nullptr;
+  for (const WifiAct &a : s.acts) {
+    if (a.kind == k) found = &a;
+  }
+  return found;
+}
+
 static void testJoinErasesKept() {
+  // Joined a listed credential of a home role: its kept ones may go (both values).
   JoinSim s;
   s.cands = {cand("c4", WIFI_ROLE_PRIMARY, false, "Casa"), cand("u1", WIFI_ROLE_PRIMARY, false, "Casa", true)};
   s.aps = {ap("Casa", -50)};
   s.works = {"c4"};
   s.start();
-  CHECK(s.runUntil([&] { return s.count(WJA_ERASE_KEPT_ROLE) == 1; }, 10000));
+  CHECK(s.runUntil([&] { return s.count(WJA_ERASE_KEPT) == 1; }, 10000));
   CHECK(s.on == "c4");
-  // Joining the kept one itself erases nothing; nor does the backup.
+  const WifiAct *e = lastOf(s, WJA_ERASE_KEPT);
+  CHECK(e && e->role == WIFI_ROLE_PRIMARY && !e->dropped);
+  // Joining the kept one itself erases nothing; nor does joining the backup, and the
+  // dropped-without-same-role rule never takes a kept home credential whose role is listed.
   JoinSim k;
   k.cands = {cand("c4", WIFI_ROLE_PRIMARY, false, "Casa"), cand("u1", WIFI_ROLE_PRIMARY, false, "Casa", true),
              cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
@@ -1243,7 +1316,63 @@ static void testJoinErasesKept() {
   k.start();
   CHECK(k.runUntil([&] { return k.on == "u1"; }, 20000));
   k.runUntil([&] { return false; }, 5000);
-  CHECK(k.count(WJA_ERASE_KEPT_ROLE) == 0);
+  CHECK(k.count(WJA_ERASE_KEPT) == 0);
+  JoinSim b;
+  b.cands = {cand("c4", WIFI_ROLE_PRIMARY, false, "Casa"), cand("u1", WIFI_ROLE_PRIMARY, false, "Casa", true),
+             cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+  b.aps = {ap("Phone", -40)};
+  b.works = {"b"};
+  b.start();
+  CHECK(b.runUntil([&] { return b.on == "b"; }, kWifiBackupAfterMs + 60000, 500));
+  b.runUntil([&] { return false; }, 5000);
+  CHECK(b.count(WJA_ERASE_KEPT) == 0);
+}
+
+// kEraseDroppedWithoutSameRole: a kept backup, or a kept credential of a removed role, is erased
+// after the next successful join elsewhere; never on leaving it.
+static void testJoinErasesDropped() {
+  const int want = kEraseDroppedWithoutSameRole ? 1 : 0;
+  // A kept backup from before a reboot (the machine starts fresh): erased after the first join.
+  JoinSim s;
+  s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Casa"), cand("ob", WIFI_ROLE_BACKUP, false, "Old", true),
+             cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+  s.aps = {ap("Casa", -50)};
+  s.works = {"p"};
+  s.start();
+  CHECK(s.runUntil([&] { return s.j.state() == WifiJoin::ST_CONNECTED; }, 10000));
+  s.runUntil([&] { return false; }, 2000);
+  CHECK(s.count(WJA_ERASE_KEPT) == want);
+  const WifiAct *e = lastOf(s, WJA_ERASE_KEPT);
+  if (want) {
+    CHECK(e && e->dropped && e->role == 0 && strcmp(e->id, "p") == 0);
+  }
+  // A kept credential of a removed role (no listed secondary).
+  JoinSim r;
+  r.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Casa"), cand("os", WIFI_ROLE_SECONDARY, false, "Gone", true)};
+  r.aps = {ap("Casa", -50)};
+  r.works = {"p"};
+  r.start();
+  CHECK(r.runUntil([&] { return r.j.state() == WifiJoin::ST_CONNECTED; }, 10000));
+  r.runUntil([&] { return false; }, 2000);
+  CHECK(r.count(WJA_ERASE_KEPT) == want);
+  // On the kept backup itself: nothing while on it, nothing on leaving it, then erased after the
+  // switch joins a home network.
+  JoinSim o;
+  o.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Casa"), cand("ob", WIFI_ROLE_BACKUP, false, "Old", true)};
+  o.aps = {ap("Old", -40)};
+  o.works = {"ob"};
+  o.start();
+  CHECK(o.runUntil([&] { return o.on == "ob"; }, kWifiBackupAfterMs + 60000, 500));
+  o.runUntil([&] { return false; }, 5000);
+  CHECK(o.count(WJA_ERASE_KEPT) == 0);
+  o.works.clear();
+  o.connected = false;  // the hotspot goes away: leaving it
+  o.runUntil([&] { return false; }, 30000, 500);
+  CHECK(o.count(WJA_ERASE_KEPT) == 0);
+  o.works = {"p"};
+  CHECK(o.runUntil([&] { return o.j.state() == WifiJoin::ST_CONNECTED && o.on == "p"; }, 60000, 500));
+  o.runUntil([&] { return false; }, 2000);
+  CHECK(o.count(WJA_ERASE_KEPT) == want);
 }
 
 int main() {
@@ -1272,6 +1401,8 @@ int main() {
   testJoinRoam();
   testJoinRestarts();
   testJoinErasesKept();
-  printf("test_wifi: %d checks, %d failures\n", gChecks, gFailures);
+  testJoinErasesDropped();
+  printf("test_wifi (kEraseDroppedWithoutSameRole=%d): %d checks, %d failures\n",
+         kEraseDroppedWithoutSameRole ? 1 : 0, gChecks, gFailures);
   return gFailures ? 1 : 0;
 }

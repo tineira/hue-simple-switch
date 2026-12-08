@@ -395,11 +395,8 @@ inline void consoleDoSync() {
   if (gNvsEpoch != epoch || gHueRepairActive) {
     return;
   }
-  // ...and no poll until that register went through (the next sync tries again).
-  if (wifiNeedsRegister()) {
-    LOGLN("console: Wi-Fi list not registered yet, poll waits");
-    return;
-  }
+  // Polls go on either way (config, OTA, its confirmation); until that register went through,
+  // a `networks` list is ignored (wifiApplyPending) and the next sync registers again.
   consoleFetchConfig();
   // `networks` from that poll: opened and applied now that its body is freed.
   if (gNvsEpoch == epoch) {
