@@ -341,6 +341,20 @@ inline const char *wifiJsonMember(const char *obj, const char *key) {
   }
 }
 
+// The body is one whole JSON object: it opens with `{`, that object closes, and only whitespace
+// follows. false for a body cut short (a timeout mid-body on weak Wi-Fi): it is no body at all.
+inline bool wifiJsonComplete(const char *body) {
+  if (!body) {
+    return false;
+  }
+  const char *p = wifiJsonWs(body);
+  if (*p != '{') {
+    return false;
+  }
+  const char *end = wifiJsonSkip(p);
+  return end && *wifiJsonWs(end) == 0;
+}
+
 // --- ids and names ---
 
 // 1–8 characters [a-z0-9].

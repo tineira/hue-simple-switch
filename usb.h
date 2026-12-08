@@ -193,8 +193,12 @@ inline void usbHandleWifiSettings(const uint8_t *data, uint8_t dataLen) {
     return;
   }
 
-  // A NUL inside the name or password cannot reach the Wi-Fi driver.
-  if (memchr(data + 1, 0, ssidLen) || memchr(data + 2 + ssidLen, 0, passLen)) {
+  // A NUL inside the name or password cannot reach the Wi-Fi driver; no control bytes in a name.
+  bool bad = memchr(data + 2 + ssidLen, 0, passLen) != nullptr;
+  for (uint8_t i = 0; i < ssidLen; i++) {
+    bad = bad || data[1 + i] < 0x20 || data[1 + i] == 0x7F;
+  }
+  if (bad) {
     usbSendError(kImprovErrInvalid);
     return;
   }

@@ -317,8 +317,13 @@ inline void consoleFetchConfig() {
   }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
-  // Likewise `networks`: read now, applied by consoleDoSync once this body is freed.
-  wifiParsePoll(body.c_str());
+  // Likewise `networks`: read now, applied by consoleDoSync once this body is freed. Only from an
+  // https:// console (verified TLS): a plain-http LAN console gets no password changes applied.
+  if (consoleBaseUrl().startsWith("https://")) {
+    wifiParsePoll(body.c_str());
+  } else if (jsonHasKey(body.c_str(), "networks")) {
+    LOGLN("wifi: networks ignored: the console is not https");
+  }
   // Parse into the stage buffer (only this task writes it), then swap under the lock.
   uint32_t rev = 0;
   if (!recipesParseConfig(body.c_str(), &rev)) {

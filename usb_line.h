@@ -113,6 +113,12 @@ inline HuenetErr huenetParse(const char *line, HuenetArgs &out) {
   }
   const bool ssidLong = r == WIFI_PCT_TOO_LONG;
   out.ssidLen = ssidLong ? 0 : n;
+  // No control bytes in a network name (they would reach the console's pages and logs).
+  for (size_t i = 0; i < out.ssidLen; i++) {
+    if (out.ssid[i] < 0x20 || out.ssid[i] == 0x7F) {
+      return HUENET_ENCODING;
+    }
+  }
   r = wifiPctDecode(f[2], fl[2], out.pass, 64, &n);
   if (r == WIFI_PCT_ENCODING) {
     return HUENET_ENCODING;

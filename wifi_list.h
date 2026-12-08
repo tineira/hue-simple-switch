@@ -244,7 +244,8 @@ inline bool wifiParseItem(const char *obj, WifiNetItem &it) {
 // Reads `networks` from a poll's 200 body (a top-level member). Absent: present = false.
 inline void wifiParseNetworks(const char *body, WifiNetList &out) {
   memset(&out, 0, sizeof(out));
-  if (!body) {
+  // A body cut short is no body: nothing applied, nothing reported, the next poll retries.
+  if (!wifiJsonComplete(body)) {
     return;
   }
   const char *net = wifiJsonMember(body, "networks");
@@ -350,6 +351,13 @@ inline WifiApplyResult wifiCheckNetworks(const WifiList &held, const WifiNetList
   if (cur[WIFI_ROLE_PRIMARY] != 1) {
     r.err = WIFI_APPLY_LIST;
     return r;
+  }
+  // A `u` id is the board's own (USB writes): one it does not hold cannot come from the console.
+  for (uint8_t i = 0; i < in.n; i++) {
+    if (in.items[i].id[0] == 'u' && wifiListFind(held, in.items[i].id) < 0) {
+      r.err = WIFI_APPLY_LIST;
+      return r;
+    }
   }
   for (uint8_t i = 0; i < in.n; i++) {
     const WifiNetItem &it = in.items[i];

@@ -189,6 +189,16 @@ static void testJsonString() {
   CHECK(wifiJsonString(&p, out, 32, &n) && n == 32);
 }
 
+static void testJsonComplete() {
+  CHECK(wifiJsonComplete("{\"a\":1}"));
+  CHECK(wifiJsonComplete(" \n{\"a\":{\"b\":\"}\"}} \r\n"));
+  CHECK(!wifiJsonComplete("{\"a\":{\"b\":1}"));
+  CHECK(!wifiJsonComplete("{\"a\":\"x"));
+  CHECK(!wifiJsonComplete("{\"a\":1}x"));
+  CHECK(!wifiJsonComplete(""));
+  CHECK(!wifiJsonComplete(nullptr));
+}
+
 static void testJsonMember() {
   const char *j = "{\"a\":{\"networks\":1},\"s\":\"\\\"networks\\\":\",\"networks\":{\"rev\":3}}";
   const char *v = wifiJsonMember(j, "networks");
@@ -536,6 +546,29 @@ static std::string errText(const WifiApplyResult &r) {
   return b;
 }
 
+// A poll body cut short (a timeout mid-body) is no body: no list, and so no net_error=list.
+static void testTruncatedBody() {
+  const std::string full = std::string("{\"rev\":12,\"networks\":{\"rev\":7,\"items\":[") +
+                           "{\"id\":\"u1\",\"role\":\"primary\",\"next\":false,\"ssid\":\"Casa\"}]},\"pollSec\":30}";
+  WifiNetList nl;
+  wifiParseNetworks(full.c_str(), nl);
+  CHECK(nl.present && !nl.malformed);
+  bool anyReported = false;
+  for (size_t cut = 1; cut < full.size(); cut++) {
+    const std::string part = full.substr(0, cut);
+    wifiParseNetworks(part.c_str(), nl);
+    CHECK(!nl.present);
+    SimStore st;
+    WifiList l;
+    seed(st, l, {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a")}, 3, 1);
+    static WifiList scratch;
+    FakeOpener op;
+    const WifiApplyResult r = wifiApplyNetworks(l, nl, "u1", op, st, scratch);
+    anyReported = anyReported || r.err != WIFI_APPLY_OK || !st.ops.empty();
+  }
+  CHECK(!anyReported);
+}
+
 static void testNetErrors() {
   SimStore st;
   WifiList l;
@@ -555,7 +588,8 @@ static void testNetErrors() {
       {nets(4, {item("u1", "primary", false, "Casa2")}), "list"},   // held id, other SSID
       {"{\"networks\":{\"rev\":4,\"items\":{}}}", "list"},
       {nets(4, {u1, item("c2", "primary", true, "Casa")}), "missing:c2"},
-      {nets(4, {u1, item("u9", "backup", false, "B")}), "missing:u9"},  // a `u` id this board does not hold
+      {nets(4, {u1, item("u9", "backup", false, "B")}), "list"},  // a `u` id this board does not hold
+      {nets(4, {u1, item("u9", "backup", false, "B", "pw:x")}), "list"},  // ...even with `sealed`
       {nets(4, {u1, item("c2", "primary", true, "Casa", "bad")}), "open:c2"},
       {nets(4, {u1, item("c2", "primary", true, "Casa", "pw:a"), item("c3", "backup", false, "B", "bad")}),
        "open:c3"},
@@ -897,6 +931,9 @@ static void testHuenet() {
   CHECK(huenetParse("HUENET backup Casa p%zz", a) == HUENET_ENCODING);
   CHECK(huenetParse("HUENET backup Casa pw extra", a) == HUENET_ENCODING);
   CHECK(huenetParse("HUENET backup Ca\x7fsa pw", a) == HUENET_ENCODING);
+  CHECK(huenetParse("HUENET backup Ca%01sa pw", a) == HUENET_ENCODING);  // a control byte in the name
+  CHECK(huenetParse("HUENET backup Ca%7Fsa pw", a) == HUENET_ENCODING);
+  CHECK(huenetParse("HUENET backup Casa p%01w", a) == HUENET_OK);  // the password may hold any byte
   CHECK(huenetParse(("HUENET backup " + std::string(33, 's') + " pw").c_str(), a) == HUENET_SSID);
   CHECK(huenetParse(("HUENET backup Casa " + std::string(65, 'p')).c_str(), a) == HUENET_PASSWORD);
   CHECK(huenetParse("HUENET backup  pw", a) == HUENET_PASSWORD);  // a password with an empty SSID
@@ -1380,12 +1417,14 @@ int main() {
   testPctDecode();
   testJsonString();
   testJsonMember();
+  testJsonComplete();
   testIds();
   testSealVectors();
   testSealDocVector();
   testSealRules();
   testBlobCodec();
   testParseNetworks();
+  testTruncatedBody();
   testNetErrors();
   testApplyOrder();
   testEraseRules();
