@@ -413,6 +413,7 @@ static WifiCred cred(const char *id, uint8_t role, bool next, const char *ssid, 
 }
 
 static void seed(SimStore &st, WifiList &l, std::vector<WifiCred> cs, uint32_t nrev, uint32_t last) {
+  st.blobs.clear();  // a fresh NVS for each scenario
   for (const WifiCred &c : cs) {
     uint8_t b[kWifiBlobMax];
     const size_t n = wifiCredEncode(c, b);
