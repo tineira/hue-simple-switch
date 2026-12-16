@@ -75,7 +75,7 @@ Contract: `hue-switch-console/docs/definitions.md`, `docs/device-api.md` and `do
 2. The XIAO discovers the Bridge (mDNS `_hue._tcp`, NVS, `discovery.meethue.com`) and pairs the Hue key (three orange flashes → Bridge button). IP and key stay in NVS, not in `config.h`.
 3. Register: `POST /api/device/register` with `product: "simple"`, MAC, `channels[]` and snapshot (lights/rooms/scenes). Poll: `GET /api/device/config?mac=&rev=&firmware=` at boot, then every `X-Poll-Sec` seconds from the console (clamped 30 s to 1 h; `204` = unchanged, keep NVS), once more right after a new `rev` is saved, and 1 h after a `401`. Without the header (older console): ~1 min without recipes, 1 h with some. With recipes, register (topology) at most hourly.
 4. Arduino IDE 2.3.10: open `hue-simple-switch.ino`, board **XIAO_ESP32C6**.
-5. Or arduino-cli: `arduino-cli compile --profile xiao-c6 .`
+5. Or arduino-cli: `arduino-cli compile --profile xiao-c6 .`, or `pwsh -NoProfile -File scripts/build-firmware.ps1` (the same compile as CI, outputs in `build/esp32.esp32.XIAO_ESP32C6`; it copies `config.example.h` to `config.h` when that is missing).
 
 List lamps (diagnostics):
 
@@ -84,6 +84,20 @@ curl -k -H "hue-application-key: KEY" https://BRIDGE_IP/clip/v2/resource/light
 ```
 
 `config.h` is not committed. Product onboarding = the USB installer on hue.tineira.com.
+
+### Remote build
+
+`scripts/remote-build.ps1` compiles on another PC over SSH, so a build does not load this one. It runs `scripts/build-firmware.ps1` there and copies the outputs back into `build/esp32.esp32.XIAO_ESP32C6`, so upload commands do not change.
+
+```
+pwsh -NoProfile -File scripts/remote-build.ps1               # the last commit
+pwsh -NoProfile -File scripts/remote-build.ps1 -WorkingTree  # uncommitted changes too
+```
+
+- **Hosts** (the maintainer's, in `$BuildHosts`, SSH aliases with key auth in `~/.ssh/config`): `inv-build` (LAN) first, then `zenbooktom-build` (Tailscale). A host that does not answer in 5 s is skipped. `-HostAlias` picks hosts. Exit code 3: every host is busy (with `-NoWait`; without it the script waits for the first reachable host). Exit code 4: no host is reachable.
+- **What is sent:** the last commit (or with `-WorkingTree` a snapshot of tracked and untracked, not ignored, files) is pushed to the bare repo `D:/hue-build/hue-simple-switch.git` on the host as `build/<folder>`, where `<folder>` holds this checkout. It is checked out in `D:\hue-build\work\<folder>\hue-simple-switch`. `config.h` is never sent: the host writes one with this checkout's `SERIAL_DEBUG` (or `-SerialDebug 0|1`). `-Clean` builds everything again.
+- **One Simple build at a time per host** (`D:\hue-build\hue-simple-switch.lock`). It runs beside `hue-round-switch`'s and GigaDash's builds, which have their own locks. Until a build with this `sketch.yaml` has passed on a host (a marker in `D:\a15h\hue-profiles-installed`), the whole build also holds `D:\hue-build\install.lock`, which `hue-round-switch`'s script takes too, so the two never install the core at once.
+- **Arduino data folder:** `D:\a15h` on both hosts, for the build process only (`ARDUINO_DIRECTORIES_DATA`; the global arduino-cli config is not changed), shared with `hue-round-switch` (both use core 3.3.12). It is short because longer paths on `inv-build` pass Windows' 260-character limit in GCC. Objects go to `D:\hue-build\obj\<folder>-hue-simple-switch`, and the sketchbook is an empty `D:\hue-build\arduino-user`.
 
 ## Release
 
