@@ -22,8 +22,8 @@
 //
 // When the first pass finds no Bridge, a second pass (hueScanSecondPass) tries the hosts again,
 // except those that already answered HTTP (a whole response, or any status but 200:
-// hueScanProbeAnswered) and those whose probe reached TLS and failed there (hueScanTlsFailed):
-// neither is a Bridge that was missed. A host can miss the first pass's short connect (a real
+// hueScanProbeAnswered) and those whose TLS peer rejected the handshake in a way a Bridge never
+// does (hueScanTlsFailed): neither is a Bridge that was missed. A host can miss the first pass's short connect (a real
 // Bridge Pro did, on the first re-pair after a restart). The caller's time budget ends either pass.
 
 static const uint32_t kHueScanWidestMask = 0xFFFFFF00u;
@@ -279,16 +279,26 @@ inline bool hueScanProbeAnswered(int httpCode, bool complete) {
   return httpCode > 0 && (complete || httpCode != 200);
 }
 
-// The probe's TLS connect failed at the TLS stage, not the TCP one (the host accepted 443 on the
-// step before). sslErr is NetworkClientSecure::lastError(): an mbedTLS error (below -1) comes from
-// the handshake; -1 is either a TCP connect that failed (within its tcpTimeoutMs) or a handshake
-// that ran past its own timeout, told apart by how long connect() took. Pass 2 skips such a host:
-// it does not speak TLS the way a Bridge does (TIN-1352).
-inline bool hueScanTlsFailed(int sslErr, uint32_t connectMs, uint32_t tcpTimeoutMs) {
-  if (sslErr < -1) {
-    return true;
+// The probe's handshake was rejected by what the peer sent: TLS protocol or alert errors only
+// (sslErr is NetworkClientSecure::lastError()), which prove the host answered with something a
+// Bridge never sends. Pass 2 skips such a host (TIN-1352). Anything that can be transient on a
+// real Bridge is NOT one of these, and pass 2 tries the host again: -1 (TCP failure or the
+// handshake timeout), every MBEDTLS_ERR_NET_* (transport, e.g. -0x0050 CONN_RESET),
+// SSL_CONN_EOF, SSL_ALLOC_FAILED (local heap), SSL_TIMEOUT, any other code. Values from the
+// core 3.3.12 mbedTLS (esp32c6-libs/3.3.12/include/mbedtls/mbedtls/include/mbedtls/ssl.h).
+inline bool hueScanTlsFailed(int sslErr) {
+  switch (sslErr) {
+    case -0x7200:  // MBEDTLS_ERR_SSL_INVALID_RECORD (ssl.h:55): not TLS records
+    case -0x7300:  // MBEDTLS_ERR_SSL_DECODE_ERROR (ssl.h:59)
+    case -0x7500:  // MBEDTLS_ERR_SSL_UNSUPPORTED_EXTENSION (ssl.h:66)
+    case -0x7700:  // MBEDTLS_ERR_SSL_UNEXPECTED_MESSAGE (ssl.h:74)
+    case -0x7780:  // MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE (ssl.h:76): the peer sent a fatal alert
+    case -0x6E80:  // MBEDTLS_ERR_SSL_BAD_PROTOCOL_VERSION (ssl.h:115)
+    case -0x6E00:  // MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE (ssl.h:117)
+      return true;
+    default:
+      return false;
   }
-  return sslErr == -1 && connectMs > tcpTimeoutMs + 500u;
 }
 
 // Parse a response in buf (len bytes, buf[len] writable). Returns the status code, or -1 if it

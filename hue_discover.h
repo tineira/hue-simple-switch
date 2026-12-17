@@ -518,8 +518,8 @@ inline bool hueScanPortOpen(uint32_t ip) {
 // read into gHueProbeBuf and capped there, the connection closed after it (Connection: close).
 // True only for a Hue Bridge (hueBridgeConfigValid); its id goes to id (17 bytes). *httpCode is
 // the HTTP status the host answered, or -1 when it gave no HTTP response. *complete: the whole
-// response arrived (hueHttpResponseComplete). *tlsFailed: the connect failed at the TLS stage
-// (hueScanTlsFailed).
+// response arrived (hueHttpResponseComplete). *tlsFailed: the peer rejected the handshake with a
+// TLS protocol or alert error (hueScanTlsFailed); transient failures never set it.
 // No usbPoll inside: a probe blocks the loop for at most kHueProbeMaxMs.
 inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode, bool *complete, bool *tlsFailed) {
   *httpCode = -1;
@@ -534,7 +534,7 @@ inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode, bool *complete, b
   if (!client.connect(hueIp4Address(ip), kHueBridgePort, kHueProbeConnectMs)) {
     char err[8];
     const int sslErr = client.lastError(err, sizeof(err));  // kept by stop() (ssl_client.cpp)
-    *tlsFailed = hueScanTlsFailed(sslErr, (uint32_t)(millis() - start), (uint32_t)kHueProbeConnectMs);
+    *tlsFailed = hueScanTlsFailed(sslErr);
     LOG("  scan %s connect failed (%d)%s\n", host, sslErr, *tlsFailed ? ", TLS" : "");
     client.stop();
     return false;

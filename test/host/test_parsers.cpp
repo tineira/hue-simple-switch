@@ -1210,14 +1210,25 @@ static void testScanProbeAnswered() {
   CHECK(hueScanProbeAnswered(200, hueHttpResponseComplete(noLen.c_str(), noLen.size(), true)));
   CHECK(!hueScanProbeAnswered(200, hueHttpResponseComplete(noLen.c_str(), noLen.size() - 3, false)));
 
-  // TLS failures: an mbedTLS error, or -1 after the TCP connect's own timeout (a handshake that
-  // ran out its 3 s); a -1 within the TCP timeout is a TCP failure (pass 2 tries the host again).
-  CHECK(hueScanTlsFailed(-0x7780, 40, 1500));   // MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE
-  CHECK(hueScanTlsFailed(-0x0050, 1500, 1500)); // MBEDTLS_ERR_NET_RECV_FAILED
-  CHECK(hueScanTlsFailed(-1, 3050, 1500));      // handshake timeout
-  CHECK(!hueScanTlsFailed(-1, 1520, 1500));     // TCP select timeout
-  CHECK(!hueScanTlsFailed(-1, 3, 1500));        // refused at once
-  CHECK(!hueScanTlsFailed(0, 3050, 1500));      // connected
+  // TLS failures: only protocol or alert errors from the peer (ssl.h, core 3.3.12) mark a host.
+  CHECK(hueScanTlsFailed(-0x7200));   // MBEDTLS_ERR_SSL_INVALID_RECORD
+  CHECK(hueScanTlsFailed(-0x7300));   // MBEDTLS_ERR_SSL_DECODE_ERROR
+  CHECK(hueScanTlsFailed(-0x7500));   // MBEDTLS_ERR_SSL_UNSUPPORTED_EXTENSION
+  CHECK(hueScanTlsFailed(-0x7700));   // MBEDTLS_ERR_SSL_UNEXPECTED_MESSAGE
+  CHECK(hueScanTlsFailed(-0x7780));   // MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE
+  CHECK(hueScanTlsFailed(-0x6E80));   // MBEDTLS_ERR_SSL_BAD_PROTOCOL_VERSION
+  CHECK(hueScanTlsFailed(-0x6E00));   // MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE
+  // Never a failure that can be transient on a real Bridge: pass 2 tries it again.
+  CHECK(!hueScanTlsFailed(-1));       // TCP failure or the 3 s handshake timeout
+  for (int net = -0x0052; net <= -0x0042; net++) {
+    CHECK(!hueScanTlsFailed(net));    // every MBEDTLS_ERR_NET_* (-0x0050 is CONN_RESET)
+  }
+  CHECK(!hueScanTlsFailed(-0x7280));  // MBEDTLS_ERR_SSL_CONN_EOF
+  CHECK(!hueScanTlsFailed(-0x7F00));  // MBEDTLS_ERR_SSL_ALLOC_FAILED (local heap)
+  CHECK(!hueScanTlsFailed(-0x6800));  // MBEDTLS_ERR_SSL_TIMEOUT
+  CHECK(!hueScanTlsFailed(-0x7880));  // MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY
+  CHECK(!hueScanTlsFailed(-0x7A00));  // MBEDTLS_ERR_SSL_BAD_CERTIFICATE (not checked: setInsecure)
+  CHECK(!hueScanTlsFailed(0));        // connected
   // Pass 2 skips a host marked for either reason.
   HueScan s;
   CHECK(hueScanBegin(s, hueIp4(192, 168, 1, 50), hueIp4(255, 255, 255, 0)));

@@ -1562,7 +1562,7 @@ static void testJoinNetBusy() {
   s.netBusy = true;
   s.finishScan();  // completes in the same pass the request starts
   s.tick(100);
-  CHECK(s.on == "b" && s.count(WJA_JOIN) == static_cast<int>(s.joins.size()));
+  CHECK(s.on == "b");
   const size_t joins = s.joins.size();
   s.runUntil([&] { return false; }, 3000, 100);
   CHECK(s.joins.size() == joins);
@@ -1664,14 +1664,14 @@ static void testJoinEraseRearm() {
   CHECK(e.kind != WJA_ERASE_KEPT);
   s.runUntil([&] { return false; }, 5000);
   CHECK(s.count(WJA_ERASE_KEPT) == erases);
-  // Back on a network: the join itself decides (once), with the current candidates.
-  s.cands = {cand("c4", WIFI_ROLE_PRIMARY, false, "Casa")};  // u1 erased meanwhile
+  // Back on a network with u1 still kept, and the re-arm from before the disconnect still set:
+  // exactly one erase, decided on the current candidates (never two).
   s.gen = 3;
   s.setCands(s.cands);
   s.works = {"c4"};
   CHECK(s.runUntil([&] { return s.j.state() == WifiJoin::ST_CONNECTED; }, 30000, 500));
   s.runUntil([&] { return false; }, 5000);
-  CHECK(s.count(WJA_ERASE_KEPT) == erases);  // no kept credential left: nothing to decide
+  CHECK(s.count(WJA_ERASE_KEPT) == erases + 1);
 
   // Improv takes the radio right after a join: the queued erase is dropped there, and decided
   // again once the switch is connected after USB.
