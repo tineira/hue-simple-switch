@@ -68,6 +68,14 @@ inline bool gImprovScanDefer = false;
 inline unsigned long gImprovScanAt = 0;
 inline unsigned long gImprovScanKickAt = 0;
 
+// Drops the Improv packet being read: wiped first (it may hold a password), on every path that
+// ends one (handled, oversize, bad header, too long, byte timeout).
+inline void usbImprovReset() {
+  wifiWipe(gUsbImprov, sizeof(gUsbImprov));
+  gUsbParse = USB_IDLE;
+  gUsbImprovLen = 0;
+}
+
 inline bool usbWifiBusy() {
   return gImprovConnecting || gImprovScanPending;
 }
@@ -647,30 +655,25 @@ inline void usbFeed(uint8_t b) {
 
   if (gUsbParse == USB_IMPROV) {
     if (gUsbImprovLen >= kUsbImprovMax) {
-      gUsbParse = USB_IDLE;
-      gUsbImprovLen = 0;
+      usbImprovReset();
       return;
     }
     gUsbImprov[gUsbImprovLen++] = b;
     gUsbImprovMs = millis();
     if (gUsbImprovLen == 6 && memcmp(gUsbImprov, "IMPROV", 6) != 0) {
-      gUsbParse = USB_IDLE;
-      gUsbImprovLen = 0;
+      usbImprovReset();
       return;
     }
     if (gUsbImprovLen >= 9) {
       const uint8_t dlen = gUsbImprov[8];
       const size_t need = (size_t)9 + dlen + 1;
       if (need > kUsbImprovMax) {
-        gUsbParse = USB_IDLE;
-        gUsbImprovLen = 0;
+        usbImprovReset();
         return;
       }
       if (gUsbImprovLen == need) {
         usbHandleImprovPacket();
-        wifiWipe(gUsbImprov, sizeof(gUsbImprov));  // it may have carried a password
-        gUsbParse = USB_IDLE;
-        gUsbImprovLen = 0;
+        usbImprovReset();  // it may have carried a password
       }
     }
     return;
@@ -693,9 +696,7 @@ inline void usbFeed(uint8_t b) {
 
 inline void usbPoll() {
   if (gUsbParse == USB_IMPROV && gUsbImprovLen > 0 && (millis() - gUsbImprovMs) > kImprovByteMs) {
-    wifiWipe(gUsbImprov, sizeof(gUsbImprov));
-    gUsbParse = USB_IDLE;
-    gUsbImprovLen = 0;
+    usbImprovReset();
   }
   while (Serial.available() > 0) {
     usbFeed((uint8_t)Serial.read());

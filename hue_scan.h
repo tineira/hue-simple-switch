@@ -21,7 +21,9 @@
 // Bridge: the scan never pairs with another host or another Bridge.
 //
 // When the first pass finds no Bridge, a second pass (hueScanSecondPass) tries the hosts again,
-// except those that already answered HTTP: a host can miss the first pass's short connect (a real
+// except those that already answered HTTP (a whole response, or any status but 200:
+// hueScanProbeAnswered) and those whose TLS peer rejected the handshake in a way a Bridge never
+// does (hueScanTlsFailed): neither is a Bridge that was missed. A host can miss the first pass's short connect (a real
 // Bridge Pro did, on the first re-pair after a restart). The caller's time budget ends either pass.
 
 static const uint32_t kHueScanWidestMask = 0xFFFFFF00u;
@@ -34,7 +36,7 @@ struct HueScan {
   uint32_t next;   // cursor: next host to hand out
   bool done;
   uint8_t pass;          // 1, or 2 after hueScanSecondPass
-  uint8_t answered[32];  // bit (ip - first): the host answered HTTP, so pass 2 skips it
+  uint8_t answered[32];  // bit (ip - first): the host answered HTTP or failed TLS, so pass 2 skips it
   uint32_t pickIp;  // the accepted Bridge, 0 until one is found
   char pickId[17];
 };
@@ -82,7 +84,7 @@ inline bool hueScanBegin(HueScan &s, uint32_t self, uint32_t mask) {
   return true;
 }
 
-// The host answered an HTTP request (a Bridge or not): pass 2 does not try it again.
+// The host answered an HTTP request (a Bridge or not), or failed TLS: pass 2 does not try it again.
 inline void hueScanMarkAnswered(HueScan &s, uint32_t ip) {
   if (s.first > s.last || ip < s.first || ip > s.last) {
     return;
@@ -254,6 +256,49 @@ inline bool hueHttpComplete(const char *buf, size_t len) {
   }
   const long cl = hueHttpContentLength(buf, off);
   return cl >= 0 && len >= (size_t)off + (size_t)cl;
+}
+
+// The response is whole: by its own length (hueHttpComplete), or, once the peer has closed the
+// connection, a response that has no length of its own (headers in, no Content-Length, not
+// chunked) ends at that close. A cut-off body with a Content-Length or chunks is never whole.
+inline bool hueHttpResponseComplete(const char *buf, size_t len, bool closed) {
+  if (hueHttpComplete(buf, len)) {
+    return true;
+  }
+  if (!closed) {
+    return false;
+  }
+  const long off = hueHttpBodyOffset(buf, len);
+  return off >= 0 && !hueHttpChunked(buf, off) && hueHttpContentLength(buf, off) < 0;
+}
+
+// A probe counts as answered (pass 2 skips the host) only for a whole response, or a status
+// other than 200: a 200 cut off before its body was complete may be a Bridge slow to send it
+// (TIN-1352).
+inline bool hueScanProbeAnswered(int httpCode, bool complete) {
+  return httpCode > 0 && (complete || httpCode != 200);
+}
+
+// The probe's handshake was rejected by what the peer sent: TLS protocol or alert errors only
+// (sslErr is NetworkClientSecure::lastError()), which prove the host answered with something a
+// Bridge never sends. Pass 2 skips such a host (TIN-1352). Anything that can be transient on a
+// real Bridge is NOT one of these, and pass 2 tries the host again: -1 (TCP failure or the
+// handshake timeout), every MBEDTLS_ERR_NET_* (transport, e.g. -0x0050 CONN_RESET),
+// SSL_CONN_EOF, SSL_ALLOC_FAILED (local heap), SSL_TIMEOUT, any other code. Values from the
+// core 3.3.12 mbedTLS (esp32c6-libs/3.3.12/include/mbedtls/mbedtls/include/mbedtls/ssl.h).
+inline bool hueScanTlsFailed(int sslErr) {
+  switch (sslErr) {
+    case -0x7200:  // MBEDTLS_ERR_SSL_INVALID_RECORD (ssl.h:55): not TLS records
+    case -0x7300:  // MBEDTLS_ERR_SSL_DECODE_ERROR (ssl.h:59)
+    case -0x7500:  // MBEDTLS_ERR_SSL_UNSUPPORTED_EXTENSION (ssl.h:66)
+    case -0x7700:  // MBEDTLS_ERR_SSL_UNEXPECTED_MESSAGE (ssl.h:74)
+    case -0x7780:  // MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE (ssl.h:76): the peer sent a fatal alert
+    case -0x6E80:  // MBEDTLS_ERR_SSL_BAD_PROTOCOL_VERSION (ssl.h:115)
+    case -0x6E00:  // MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE (ssl.h:117)
+      return true;
+    default:
+      return false;
+  }
 }
 
 // Parse a response in buf (len bytes, buf[len] writable). Returns the status code, or -1 if it

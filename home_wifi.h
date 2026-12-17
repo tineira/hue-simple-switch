@@ -5,12 +5,20 @@
 // design TIN-1526.
 //
 // - NVS namespace `wifi` (firmware-owned): `sk` (X25519 private key), `nrev`, `last` (the `u` id
-//   counter), one blob `n_<id>` per credential. The Wi-Fi driver keeps no copy of its own:
-//   WiFi.persistent(false) before the first WiFi.mode() (wifiBegin), so every join is RAM only.
+//   counter), one blob `n_<id>` per credential, `jn` (since 0.9.1: the ids joined at least once,
+//   wifi_list.h). The Wi-Fi driver keeps no copy of its own: WiFi.persistent(false) before the
+//   first WiFi.mode() (wifiBegin), so every join is RAM only.
 // - Migration: a network still in the driver's NVS (namespace nvs.net80211, written by firmware
-//   < 0.9.0) becomes the current primary with a new `u` id. The driver's copy is erased at once,
-//   except on the first boot of an OTA image (PENDING_VERIFY): then after otaConfirm(), so a
-//   rollback still finds its network. The 60-minute chip restart waits for that confirmation too.
+//   < 0.9.0) becomes the current primary with a new `u` id, only when the list has no current
+//   primary (since 0.9.1; with one, only the driver's copy is erased again). The driver's copy is
+//   erased at once, except on the first boot of an OTA image (PENDING_VERIFY): then after
+//   otaConfirm(), so a rollback still finds its network. The 60-minute chip restart waits for that
+//   confirmation too. If the NVS write fails and no primary is stored, the driver's network is
+//   kept in RAM as a fallback candidate (gWifiFallback, kWifiFallbackId) so the switch still
+//   joins it; the driver's copy stays, so the next boot migrates again. While the fallback is in
+//   use the switch registers no key or list and ignores the console's lists.
+// - The join machine holds back roam and backup scans while one of the switch's own TLS requests
+//   may be open (gConsoleNetActive, the Hue worker, a Bridge search): read-only checks, no claim.
 // - Tasks: the loop runs the join machine, USB writes and kept-credential erases; the console
 //   task registers, polls and applies `networks`. gWifiMux guards the RAM list and every NVS
 //   write of the namespace. An apply opens its blobs before it takes the lock, then checks the
@@ -71,6 +79,20 @@ inline volatile bool gWifiOtaConfirmed = false;
 inline WifiList gWifiScratch;
 inline WifiNetList gWifiNet;
 inline bool gWifiNetPending = false;
+// Complete 2xx polls since boot, counted after their list was applied (console task): a dropped
+// kept-credential erase is decided again after the next one (gWifiEraseRearm).
+inline volatile uint32_t gWifiPollSeq = 0;
+
+// The migration's fallback (gWifiMux): the driver's network when it could not be written to NVS
+// and the list has no current primary. RAM only; ends on a successful Improv store or HUECLR.
+struct WifiFallback {
+  bool active;
+  uint8_t ssidLen;
+  uint8_t ssid[33];
+  uint8_t passLen;
+  char pass[65];
+};
+inline WifiFallback gWifiFallback;
 
 // --- loop task state ---
 inline WifiJoin gWifiJoin;
@@ -87,6 +109,11 @@ inline uint32_t gWifiEraseGen = 0;
 inline uint8_t gWifiEraseRole = 0;
 inline bool gWifiEraseDropped = false;
 inline char gWifiEraseExcept[9] = "";
+// A decided erase was dropped (list changed, NVS failed): decide again after the next poll.
+inline bool gWifiEraseRearm = false;
+inline uint32_t gWifiRearmSeq = 0;
+// The credential just joined, to mark in `jn` (wifiMarkJoined) once the lock is free.
+inline char gWifiMarkId[9] = "";
 // The attempt in progress: a join counts only with an IP obtained after it started (never the
 // old link), and a begin() that failed at once is a failed attempt.
 inline volatile uint32_t gWifiGotIpCount = 0;
@@ -96,6 +123,11 @@ RTC_NOINIT_ATTR static uint32_t gWifiOutageRestart;
 
 inline void wifiLock() { xSemaphoreTake(gWifiMux, portMAX_DELAY); }
 inline void wifiUnlock() { xSemaphoreGive(gWifiMux); }
+
+// Declared in hue_discover.h for huePairPoll (loop task, like gWifiScanActive).
+inline bool wifiScanRunning() { return gWifiScanActive; }
+
+inline void wifiFallbackWipe() { wifiWipe(&gWifiFallback, sizeof(gWifiFallback)); }
 
 inline void wifiSetOnId(const char *id) {
   portENTER_CRITICAL(&gWifiOnMux);
@@ -180,7 +212,52 @@ inline void wifiLoadList() {
   }
   wifiWipe(b, sizeof(b));
   p.end();
+  // `jn`: raw NVS, so a board without it (before 0.9.1, or nothing joined yet) logs no error.
+  nvs_handle_t h;
+  if (nvs_open(kWifiNs, NVS_READONLY, &h) == ESP_OK) {
+    char jn[kWifiJoinedMax];
+    size_t len = sizeof(jn);
+    if (nvs_get_str(h, "jn", jn, &len) == ESP_OK) {
+      wifiJoinedParse(jn, gWifiList);
+    }
+    nvs_close(h);
+  }
   gWifiGen++;
+}
+
+// Marks gWifiMarkId as joined once in `jn` (loop task, after a join or an Improv store). Waits
+// for a free lock (next pass). Rewrites `jn` from the held joined ids, so stale ids go too. A
+// failed write reverts the RAM mark (it is only a rank). No gWifiGen bump: the candidates do not
+// carry it, and 0.9.0 ignores `jn`, so it need not wait for an update's confirmation.
+inline void wifiMarkJoined() {
+  if (!gWifiMarkId[0]) {
+    return;
+  }
+  if (wifiIsFallbackId(gWifiMarkId)) {
+    gWifiMarkId[0] = 0;
+    return;
+  }
+  if (xSemaphoreTake(gWifiMux, 0) != pdTRUE) {
+    return;
+  }
+  const int i = wifiListFind(gWifiList, gWifiMarkId);
+  if (i >= 0 && !gWifiList.c[i].joined) {
+    gWifiList.c[i].joined = true;
+    static char jn[kWifiJoinedMax];
+    wifiJoinedFormat(gWifiList, jn, sizeof(jn));
+    Preferences p;
+    bool ok = p.begin(kWifiNs, false);
+    if (ok) {
+      ok = p.putString("jn", jn) == strlen(jn);
+      p.end();
+    }
+    if (!ok) {
+      gWifiList.c[i].joined = false;
+      LOG("wifi: joined mark for %s not saved\n", gWifiMarkId);
+    }
+  }
+  gWifiMarkId[0] = 0;
+  wifiUnlock();
 }
 
 // Debug builds: NVS use around list changes, with the `wifi` namespace's own count.
@@ -296,19 +373,45 @@ inline void wifiMacHex(char out[13]) {
   snprintf(out, 13, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-// The key pair: loaded from NVS, or created on demand (first boot with this feature, HUEPUB,
-// HUENET, also right after HUECLR). Under gWifiMux.
+inline WifiNvsRes wifiNvsRes(esp_err_t e) {
+  return e == ESP_OK ? WIFI_NVS_OK : e == ESP_ERR_NVS_NOT_FOUND ? WIFI_NVS_NOT_FOUND : WIFI_NVS_ERROR;
+}
+
+// The key pair: loaded from NVS, or created only when NVS says it is not there (first boot with
+// this feature, HUEPUB, HUENET, also right after HUECLR). Any other read error is a fault
+// (wifiKeyDecide): nothing written, false returned (HUEPUB and HUENET answer HUEERR key, the
+// register sends no key), not cached, so the next call reads again. Raw NVS, because Preferences
+// reports every error as "no key". Under gWifiMux.
 inline bool wifiKeyEnsureLocked() {
   if (gWifiKeyOk) {
     return true;
   }
-  Preferences p;
-  bool have = false;
-  if (p.begin(kWifiNs, true)) {
-    have = p.getBytesLength("sk") == 32 && p.getBytes("sk", gWifiSk, 32) == 32;
-    p.end();
+  nvs_handle_t h;
+  const esp_err_t openErr = nvs_open(kWifiNs, NVS_READONLY, &h);
+  esp_err_t findErr = ESP_FAIL;
+  esp_err_t getErr = ESP_FAIL;
+  bool isBlob = false;
+  size_t len = 0;
+  if (openErr == ESP_OK) {
+    nvs_type_t type = NVS_TYPE_ANY;
+    findErr = nvs_find_key(h, "sk", &type);
+    if (findErr == ESP_OK && type == NVS_TYPE_BLOB) {
+      isBlob = true;
+      len = 32;
+      getErr = nvs_get_blob(h, "sk", gWifiSk, &len);
+    }
+    nvs_close(h);
   }
-  if (!have) {
+  const WifiKeyDecision d =
+      wifiKeyDecide(wifiNvsRes(openErr), wifiNvsRes(findErr), isBlob, wifiNvsRes(getErr), len);
+  if (d == WIFI_KEY_FAULT) {
+    wifiWipe(gWifiSk, 32);
+    LOG("wifi: key unreadable (open %d, find %d, get %d, %u bytes): not replaced\n", static_cast<int>(openErr),
+        static_cast<int>(findErr), static_cast<int>(getErr), static_cast<unsigned>(len));
+    return false;
+  }
+  if (d == WIFI_KEY_CREATE) {
+    Preferences p;
     esp_fill_random(gWifiSk, 32);
     gWifiSk[0] &= 248;
     gWifiSk[31] &= 127;
@@ -385,10 +488,18 @@ inline bool wifiImprovStored(const uint8_t *ssid, size_t ssidLen, const char *pa
   char id[9];
   const bool ok = wifiUsbStore(WIFI_ROLE_PRIMARY, ssid, ssidLen, pass, passLen, true, id);
   if (ok) {
+    // A stored primary: the migration fallback (if any) has served its turn.
+    wifiLock();
+    if (gWifiFallback.active) {
+      wifiFallbackWipe();
+      gWifiGen++;
+    }
+    wifiUnlock();
     gWifiDriverErasePending = false;
     wifiEraseDriverCopy();
     wifiSetOnId(id);
     gWifiJoin.noteExternalJoined(id, millis());
+    snprintf(gWifiMarkId, sizeof(gWifiMarkId), "%s", id);  // joined: mark it in `jn`
   }
   return ok;
 }
@@ -426,8 +537,11 @@ inline bool wifiForgetAll() {
   gWifiPkB64[0] = 0;
   gWifiKeyOk = false;
   gWifiDriverErasePending = false;
+  wifiFallbackWipe();
   gWifiGen++;
   wifiUnlock();
+  gWifiEraseRearm = false;
+  gWifiMarkId[0] = 0;
   const bool driver = wifiEraseDriverCopy() || wifiEraseDriverCopy();
   gWifiNetError[0] = 0;
   gWifiRejectedRev = 0;
@@ -475,22 +589,48 @@ inline void wifiBegin() {
   wifiLoadList();
   wifiUnlock();
 
-  // Migration: whenever the driver still holds a network (esp_wifi_init read it from NVS before
-  // the storage was set to RAM).
+  // Migration: the driver still holds a network (esp_wifi_init read it from NVS before the
+  // storage was set to RAM) and the list has no current primary. With one (an earlier migration
+  // whose driver erase failed, or a list written since), only the driver's copy is erased again:
+  // migrating again would replace that primary with the old network.
   wifi_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK && cfg.sta.ssid[0]) {
     const size_t ssidLen = strnlen(reinterpret_cast<const char *>(cfg.sta.ssid), 32);
     const size_t passLen = strnlen(reinterpret_cast<const char *>(cfg.sta.password), 64);
-    char pass[65];
-    memcpy(pass, cfg.sta.password, passLen);
-    pass[passLen] = 0;
-    char id[9] = "";
-    const bool ok = wifiUsbStore(WIFI_ROLE_PRIMARY, cfg.sta.ssid, ssidLen, pass, passLen, false, id);
-    wifiWipe(pass, sizeof(pass));
-    LOG("wifi: migrated the driver's network %.*s as %s%s\n", static_cast<int>(ssidLen),
-        reinterpret_cast<const char *>(cfg.sta.ssid), ok ? id : "(failed)",
-        gWifiBootPending ? ", driver's copy kept until the update confirms" : "");
+    wifiLock();
+    const bool havePrimary = wifiListCurrentPrimary(gWifiList) != nullptr;
+    wifiUnlock();
+    bool ok = havePrimary;
+    if (!havePrimary) {
+      char pass[65];
+      memcpy(pass, cfg.sta.password, passLen);
+      pass[passLen] = 0;
+      char id[9] = "";
+      ok = wifiUsbStore(WIFI_ROLE_PRIMARY, cfg.sta.ssid, ssidLen, pass, passLen, false, id);
+      wifiWipe(pass, sizeof(pass));
+      LOG("wifi: migrated the driver's network %.*s as %s%s\n", static_cast<int>(ssidLen),
+          reinterpret_cast<const char *>(cfg.sta.ssid), ok ? id : "(failed)",
+          gWifiBootPending ? ", driver's copy kept until the update confirms" : "");
+      if (!ok) {
+        // Nothing to join if no primary made it to NVS: keep the driver's network in RAM, as a
+        // candidate (wifiRefreshCands). Its NVS copy stays, so the next boot migrates again.
+        wifiLock();
+        if (wifiListCurrentPrimary(gWifiList) == nullptr) {
+          wifiFallbackWipe();
+          gWifiFallback.active = true;
+          gWifiFallback.ssidLen = static_cast<uint8_t>(ssidLen);
+          memcpy(gWifiFallback.ssid, cfg.sta.ssid, ssidLen);
+          gWifiFallback.passLen = static_cast<uint8_t>(passLen);
+          memcpy(gWifiFallback.pass, cfg.sta.password, passLen);
+          gWifiGen++;
+          LOGLN("wifi: migration not saved: the driver's network is used from RAM until it is");
+        }
+        wifiUnlock();
+      }
+    } else {
+      LOGLN("wifi: the driver still holds a network, the list has a primary: driver's copy erased again");
+    }
     if (ok) {
       if (gWifiBootPending) {
         gWifiDriverErasePending = true;
@@ -536,10 +676,21 @@ inline void wifiRefreshCands(uint32_t now) {
     d.ssidLen = c.ssidLen;
     memcpy(d.ssid, c.ssid, c.ssidLen);
   }
+  // The migration fallback: a kept primary (after every listed home credential, never a roam
+  // target, never erased).
+  if (gWifiFallback.active && n < kWifiSlots) {
+    WifiJoinCand &d = gWifiCands[n++];
+    memset(&d, 0, sizeof(d));
+    snprintf(d.id, sizeof(d.id), "%s", kWifiFallbackId);
+    d.role = WIFI_ROLE_PRIMARY;
+    d.kept = true;
+    d.ssidLen = gWifiFallback.ssidLen;
+    memcpy(d.ssid, gWifiFallback.ssid, gWifiFallback.ssidLen);
+  }
   gWifiCandN = n;
   gWifiCandGen = gWifiGen;
   wifiUnlock();
-  gWifiJoin.setCandidates(gWifiCands, n, now);
+  gWifiJoin.setCandidates(gWifiCands, n, now, gWifiCandGen);
 }
 
 inline bool wifiCandSsid(const uint8_t *ssid, size_t len) {
@@ -600,9 +751,17 @@ inline void wifiCollectScan(uint32_t now) {
   gWifiJoin.onScanDone(aps, na, true, now);
 }
 
+// Decide a dropped erase again after the next complete poll (wifiLoop), while connected.
+inline void wifiEraseRearmSet() {
+  gWifiEraseRearm = true;
+  gWifiRearmSeq = gWifiPollSeq;
+}
+
 // The erase the join machine decided after a join, carried out once the lock is free. It carries
-// the list generation it was decided under: a list changed meanwhile drops it (the next join
-// decides again).
+// the list generation it was decided on (WifiAct::gen), checked here under the same lock hold
+// as the erase: a list changed meanwhile drops it, and so does an NVS failure; either way it is
+// decided again after the next poll (wifiEraseRearmSet). The generation moves only when
+// something was erased or the list reloaded, so a no-op erase does not reset the join backoffs.
 inline void wifiTryEraseKept() {
   if (!gWifiErasePending) {
     return;
@@ -613,24 +772,32 @@ inline void wifiTryEraseKept() {
   gWifiErasePending = false;
   if (gWifiGen != gWifiEraseGen) {
     wifiUnlock();
-    LOGLN("wifi: list changed, kept-credential erase dropped");
+    wifiEraseRearmSet();
+    LOGLN("wifi: list changed, kept-credential erase dropped (again after the next poll)");
     return;
   }
   WifiNvsStore st;
   bool ok = st.begin();
+  bool removed = false;
   if (ok && gWifiEraseRole) {
-    ok = wifiEraseKept(gWifiList, gWifiEraseRole, st);
+    ok = wifiEraseKept(gWifiList, gWifiEraseRole, st, &removed);
   }
   if (ok && gWifiEraseDropped) {
-    ok = wifiEraseDroppedNoSameRole(gWifiList, gWifiEraseExcept, st);
+    ok = wifiEraseDroppedNoSameRole(gWifiList, gWifiEraseExcept, st, &removed);
   }
   st.end();
   if (!ok) {
-    wifiLoadList();
+    wifiLoadList();  // RAM follows NVS (bumps gWifiGen)
+  } else if (removed) {
+    gWifiGen++;
   }
-  gWifiGen++;
   wifiUnlock();
-  LOG("wifi: kept credentials erased (%s)\n", ok ? "ok" : "failed");
+  if (!ok) {
+    wifiEraseRearmSet();
+  }
+  if (!ok || removed) {
+    LOG("wifi: kept credentials erased (%s)\n", ok ? "ok" : "failed, again after the next poll");
+  }
 }
 
 inline void wifiDoJoin(const WifiAct &a) {
@@ -645,6 +812,12 @@ inline void wifiDoJoin(const WifiAct &a) {
     ssid[c.ssidLen] = 0;
     memcpy(pass, c.pass, c.passLen);
     pass[c.passLen] = 0;
+    found = true;
+  } else if (wifiIsFallbackId(a.id) && gWifiFallback.active) {
+    memcpy(ssid, gWifiFallback.ssid, gWifiFallback.ssidLen);
+    ssid[gWifiFallback.ssidLen] = 0;
+    memcpy(pass, gWifiFallback.pass, gWifiFallback.passLen);
+    pass[gWifiFallback.passLen] = 0;
     found = true;
   }
   wifiUnlock();
@@ -697,6 +870,12 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
     wifiCollectScan(now);
   }
   wifiTryEraseKept();
+  wifiMarkJoined();
+  // A dropped erase: decided again once a poll has completed since, while connected.
+  if (gWifiEraseRearm && gWifiPollSeq != gWifiRearmSeq && gWifiJoin.state() == WifiJoin::ST_CONNECTED) {
+    gWifiEraseRearm = false;
+    gWifiJoin.rearmAfterJoin();
+  }
 
   WifiJoinIn in;
   memset(&in, 0, sizeof(in));
@@ -716,6 +895,10 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
   in.inputBusy = gInputsBusy;
   in.otaPending = wifiOtaPending();
   in.usbBusy = usbBusy;
+  // The switch's own TLS traffic (read-only; each read on its own, no lock held): a console sync,
+  // a Hue call, a Bridge search or re-pair. Worst case left: the console sets its flag just after
+  // this read, and one request fails and is retried at the next poll.
+  in.netBusy = gConsoleNetActive || !hueWorkerIdle() || huePairBusy();
   // A driver disconnect at least 500 ms after the join started: that join failed.
   const uint32_t disc = gWifiDiscCount;
   if (disc != gWifiDiscSeen) {
@@ -755,13 +938,14 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
       WiFi.disconnect(false, false);  // stop the attempt: a late success would not be ours
       break;
     case WJA_JOINED:
-      wifiSetOnId(a.id);
+      wifiSetOnId(wifiIsFallbackId(a.id) ? "" : a.id);  // the fallback has no id the console knows
+      snprintf(gWifiMarkId, sizeof(gWifiMarkId), "%s", a.id);
       gWifiOutageRestart = 0;
       LOG("wifi: on %s (%s) rssi %d\n", a.id, wifiRoleName(a.role), a.rssi);
       break;
     case WJA_ERASE_KEPT:
       gWifiErasePending = true;
-      gWifiEraseGen = gWifiCandGen;  // the list the machine decided on
+      gWifiEraseGen = a.gen;  // the list the machine decided on, stamped when it decided
       gWifiEraseRole = a.role;
       gWifiEraseDropped = a.dropped;
       snprintf(gWifiEraseExcept, sizeof(gWifiEraseExcept), "%s", a.id);
@@ -791,7 +975,9 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
 // Register: `,"wifi_pk":"…","wifi_list":[…]` (nothing without a key).
 inline void wifiAppendRegister(String &out) {
   wifiLock();
-  if (gWifiKeyOk || wifiKeyEnsureLocked()) {
+  // While the migration fallback is in use, no key and no list: the console would take the empty
+  // list as the switch's networks.
+  if (!gWifiFallback.active && (gWifiKeyOk || wifiKeyEnsureLocked())) {
     out += ",\"wifi_pk\":\"";
     out += gWifiPkB64;
     out += "\",\"wifi_list\":";
@@ -865,6 +1051,8 @@ inline void wifiApplyPending(uint32_t epoch) {
     return;
   }
   gWifiNetPending = false;
+  uint8_t sk[32];  // copies of the key pair, taken under the lock (HUECLR wipes the globals)
+  uint8_t pk[32];
   WifiNetList &nl = gWifiNet;
   // A USB write the console has not registered yet: a list now could be built without the new
   // `u` id. Ignore it (no net_error); polls go on, and the list comes again after the register.
@@ -877,12 +1065,21 @@ inline void wifiApplyPending(uint32_t epoch) {
   }
   // Check and open against a copy of the list, outside the lock.
   wifiLock();
+  if (gWifiFallback.active) {
+    wifiUnlock();
+    LOGLN("wifi: list ignored while the migration fallback is in use");
+    return;  // a local state, not the list's fault: no net_error
+  }
   if (nl.revOk && nl.rev == gWifiList.nrev && !nl.malformed) {
     wifiUnlock();
     return;
   }
   gWifiScratch = gWifiList;
   const bool keyOk = gWifiKeyOk || wifiKeyEnsureLocked();
+  if (keyOk) {
+    memcpy(sk, gWifiSk, 32);
+    memcpy(pk, gWifiPk, 32);
+  }
   wifiUnlock();
   if (!keyOk) {
     wifiListClear(gWifiScratch);
@@ -901,8 +1098,8 @@ inline void wifiApplyPending(uint32_t epoch) {
       }
       const uint8_t k = gWifiOpened.n;
       size_t pl = 0;
-      if (!wifiSealOpen(kWifiCrypto, it.sealed, it.sealedLen, mac, it.role, it.ssid, it.ssidLen, gWifiSk,
-                                  gWifiPk, gWifiOpened.pass[k], &pl)) {
+      if (!wifiSealOpen(kWifiCrypto, it.sealed, it.sealedLen, mac, it.role, it.ssid, it.ssidLen, sk, pk,
+                        gWifiOpened.pass[k], &pl)) {
         r.err = WIFI_APPLY_OPEN;
         snprintf(r.errId, sizeof(r.errId), "%s", it.id);
         break;
@@ -913,18 +1110,30 @@ inline void wifiApplyPending(uint32_t epoch) {
     }
   }
   wifiListClear(gWifiScratch);
+  wifiWipe(sk, sizeof(sk));
+  wifiWipe(pk, sizeof(pk));
   bool locked = false;
   if (r.err == WIFI_APPLY_OK) {
     locked = true;
     // Apply under the lock, checked again against the live list (a USB write may have come).
-    char on[9];
-    wifiGetOnId(on);
     wifiLock();
     if (gNvsEpoch != epoch) {
       wifiUnlock();
       gWifiOpened.wipe();
       return;  // HUECLR meanwhile
     }
+    // D7: a USB write between the check above and this lock. gWifiUsbWrites moves only in
+    // wifiUsbStore under this lock, and gWifiRegisteredWrites only in this task, so the check
+    // holds until the unlock. Ignore the list as above (no net_error).
+    if (gWifiUsbWrites != gWifiRegisteredWrites || gWifiFallback.active) {
+      wifiUnlock();
+      gWifiOpened.wipe();
+      LOGLN("wifi: list ignored: a USB write came in meanwhile");
+      return;
+    }
+    // The credential the switch is on, read now (the erase rule needs the current one).
+    char on[9];
+    wifiGetOnId(on);
     wifiLogNvsStats("before Wi-Fi list apply");
     WifiNvsStore st;
     if (!st.begin()) {

@@ -590,6 +590,9 @@ static void testNetErrors() {
       {nets(4, {u1, item("c2", "primary", true, "Casa")}), "missing:c2"},
       {nets(4, {u1, item("u9", "backup", false, "B")}), "list"},  // a `u` id this board does not hold
       {nets(4, {u1, item("u9", "backup", false, "B", "pw:x")}), "list"},  // ...even with `sealed`
+      // A `u` id with `sealed` is refused, held or not (TIN-1536 item 3): the console never seals one.
+      {nets(4, {item("u1", "primary", false, "Casa", "pw:zzz")}), "list"},
+      {nets(4, {u1, item("u7", "primary", true, "Casa", "pw:x")}), "list"},
       {nets(4, {u1, item("c2", "primary", true, "Casa", "bad")}), "open:c2"},
       {nets(4, {u1, item("c2", "primary", true, "Casa", "pw:a"), item("c3", "backup", false, "B", "bad")}),
        "open:c3"},
@@ -607,10 +610,12 @@ static void testNetErrors() {
   apply(l, nets(4, {u1, item("c2", "primary", true, "Casa", "pw:a"), item("c3", "backup", false, "B")}), "u1", st,
         &op);
   CHECK(op.calls == 0);
-  // A held id accepts a change of `next`, and ignores a `sealed` it is sent.
-  WifiApplyResult r = apply(l, nets(5, {item("u1", "primary", false, "Casa", "pw:zzz")}), "u1", st);
+  // A held console id accepts a change of `next`, and ignores a `sealed` it is sent.
+  seed(st, l, {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "old"), cred("c2", WIFI_ROLE_PRIMARY, true, "Casa", "nw")},
+       3, 1);
+  WifiApplyResult r = apply(l, nets(5, {item("c2", "primary", false, "Casa", "pw:zzz")}), "c2", st);
   CHECK(r.err == WIFI_APPLY_OK && l.nrev == 5 && l.n == 1);
-  CHECK_STR(std::string(l.c[0].pass, l.c[0].passLen), "old");
+  CHECK_STR(std::string(l.c[0].pass, l.c[0].passLen), "nw");
 }
 
 static void testApplyOrder() {
@@ -798,6 +803,115 @@ static void testEraseRules() {
   // A kept id the console lists again becomes listed (unmarked).
   CHECK(apply(l, nets(8, {item("u1", "primary", false, "Casa")}), "u1", st).err == WIFI_APPLY_OK);
   CHECK(wifiListFind(l, "u1") >= 0 && !l.c[wifiListFind(l, "u1")].kept);
+
+  // The erases report whether they removed anything (the glue bumps the generation only then).
+  seed(st, l,
+       {cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_ROLE_PRIMARY, false, "Casa", "b", true),
+        cred("u3", WIFI_ROLE_BACKUP, false, "Phone", "c", true)},
+       6, 3);
+  bool removed = false;
+  CHECK(wifiEraseKept(l, WIFI_ROLE_SECONDARY, st, &removed) && !removed);
+  CHECK(wifiEraseKept(l, WIFI_ROLE_PRIMARY, st, &removed) && removed && wifiListFind(l, "u2") < 0);
+  removed = false;
+  CHECK(wifiEraseDroppedNoSameRole(l, "u3", st, &removed) && !removed);  // the one the switch is on
+  CHECK(wifiEraseDroppedNoSameRole(l, "u1", st, &removed) && removed && wifiListFind(l, "u3") < 0);
+  removed = false;
+  CHECK(wifiEraseDroppedNoSameRole(l, "u1", st, &removed) && !removed);
+}
+
+// TIN-1536 item 8: "joined once" lives in `jn`, outside the blob (0.9.0 reads every blob 0.9.1
+// writes), and ranks a kept credential like one that was already kept.
+static void testJoinedMark() {
+  // The blob is the same with or without the mark; a decoded credential starts unmarked.
+  WifiCred c = cred("u3", WIFI_ROLE_PRIMARY, false, "Casa", "pw");
+  uint8_t a[kWifiBlobMax];
+  uint8_t b[kWifiBlobMax];
+  const size_t na = wifiCredEncode(c, a);
+  c.joined = true;
+  const size_t nb = wifiCredEncode(c, b);
+  CHECK(na == nb && memcmp(a, b, na) == 0);
+  WifiCred d;
+  CHECK(wifiCredDecode("u3", b, nb, d) && !d.joined);
+
+  // Format and parse.
+  WifiList l;
+  wifiListClear(l);
+  l.c[l.n++] = cred("u1", WIFI_ROLE_PRIMARY, false, "Casa", "a");
+  l.c[l.n++] = cred("c2", WIFI_ROLE_PRIMARY, true, "Casa", "b");
+  l.c[l.n++] = cred("u9999999", WIFI_ROLE_BACKUP, false, "Phone", "c");
+  char jn[kWifiJoinedMax];
+  wifiJoinedFormat(l, jn, sizeof(jn));
+  CHECK_STR(jn, "");
+  l.c[0].joined = true;
+  l.c[2].joined = true;
+  wifiJoinedFormat(l, jn, sizeof(jn));
+  CHECK_STR(jn, "u1,u9999999");
+  WifiList m = l;
+  for (uint8_t i = 0; i < m.n; i++) m.c[i].joined = false;
+  // Stale ids (erased since), malformed ones and empty items are ignored.
+  wifiJoinedParse("u1,,gone,U2,toolongid9,c2", m);
+  CHECK(m.c[0].joined && m.c[1].joined && !m.c[2].joined);
+  for (uint8_t i = 0; i < m.n; i++) m.c[i].joined = false;
+  wifiJoinedParse(jn, m);
+  CHECK(m.c[0].joined && !m.c[1].joined && m.c[2].joined);
+  wifiJoinedParse("", m);
+  wifiJoinedParse(nullptr, m);
+  // Every slot joined, with the longest ids: fits.
+  WifiList full;
+  wifiListClear(full);
+  for (uint8_t i = 0; i < kWifiSlots; i++) {
+    char id[9];
+    snprintf(id, sizeof(id), "u%07u", 1000000u + i);
+    full.c[full.n] = cred(id, WIFI_ROLE_PRIMARY, false, "S", "p");
+    full.c[full.n++].joined = true;
+  }
+  wifiJoinedFormat(full, jn, sizeof(jn));
+  CHECK(strlen(jn) == static_cast<size_t>(kWifiSlots) * 9 - 1);
+  // A format that prunes: an erased credential's id is not written back.
+  full.n = 1;
+  wifiJoinedFormat(full, jn, sizeof(jn));
+  CHECK_STR(jn, "u1000000");
+
+  // Rank: on it 3; joined or already kept 2; current 1; next 0.
+  WifiCred cur = cred("c1", WIFI_ROLE_PRIMARY, false, "Casa", "a");
+  WifiCred nxt = cred("c2", WIFI_ROLE_PRIMARY, true, "Casa", "b");
+  CHECK(wifiKeptRank(cur, false, "c1") == 3);
+  CHECK(wifiKeptRank(cur, false, "") == 1);
+  CHECK(wifiKeptRank(nxt, false, "") == 0);
+  CHECK(wifiKeptRank(nxt, true, "") == 2);
+  nxt.joined = true;
+  CHECK(wifiKeptRank(nxt, false, "") == 2);
+  CHECK(wifiKeptRank(nxt, false, "c2") == 3);
+
+  // In an apply: two dropped primaries, offline. The `next` that was joined (e.g. before a reboot
+  // the console rolled back) is kept over the current one that never was.
+  SimStore st;
+  WifiList h;
+  seed(st, h, {cred("c1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("c2", WIFI_ROLE_PRIMARY, true, "Casa", "b")}, 6,
+       0);
+  h.c[wifiListFind(h, "c2")].joined = true;
+  CHECK(apply(h, nets(7, {item("c3", "primary", false, "Casa", "pw:c")}), "", st).err == WIFI_APPLY_OK);
+  CHECK(isKept(h, "c2") && wifiListFind(h, "c1") < 0);
+  CHECK(h.c[wifiListFind(h, "c2")].joined);  // the mark survives the apply (RAM)
+  // Without the mark the current one wins, as before.
+  seed(st, h, {cred("c1", WIFI_ROLE_PRIMARY, false, "Casa", "a"), cred("c2", WIFI_ROLE_PRIMARY, true, "Casa", "b")}, 6,
+       0);
+  CHECK(apply(h, nets(7, {item("c3", "primary", false, "Casa", "pw:c")}), "", st).err == WIFI_APPLY_OK);
+  CHECK(isKept(h, "c1") && wifiListFind(h, "c2") < 0);
+}
+
+// TIN-1536 item 4: a new key only when NVS says it is not there; any other result is a fault.
+static void testKeyDecide() {
+  const WifiNvsRes OK = WIFI_NVS_OK, NF = WIFI_NVS_NOT_FOUND, ER = WIFI_NVS_ERROR;
+  CHECK(wifiKeyDecide(NF, ER, false, ER, 0) == WIFI_KEY_CREATE);  // namespace never written
+  CHECK(wifiKeyDecide(ER, ER, false, ER, 0) == WIFI_KEY_FAULT);   // open failed otherwise
+  CHECK(wifiKeyDecide(OK, NF, false, ER, 0) == WIFI_KEY_CREATE);  // no `sk` (also after HUECLR)
+  CHECK(wifiKeyDecide(OK, ER, false, ER, 0) == WIFI_KEY_FAULT);   // lookup failed
+  CHECK(wifiKeyDecide(OK, OK, false, ER, 0) == WIFI_KEY_FAULT);   // `sk` of another type
+  CHECK(wifiKeyDecide(OK, OK, true, OK, 32) == WIFI_KEY_USE);
+  CHECK(wifiKeyDecide(OK, OK, true, OK, 31) == WIFI_KEY_FAULT);   // short blob
+  CHECK(wifiKeyDecide(OK, OK, true, ER, 32) == WIFI_KEY_FAULT);   // read failed (too long, corrupt)
+  CHECK(wifiKeyDecide(OK, OK, true, NF, 0) == WIFI_KEY_FAULT);    // vanished between find and read
 }
 
 static size_t opIndex(const SimStore &st, const std::string &op) {
@@ -987,6 +1101,9 @@ struct JoinSim {
   uint8_t bssid[6] = {0, 0, 0, 0, 0, 0};
   bool inputBusy = false;
   bool otaPending = false;
+  bool usbBusy = false;
+  bool netBusy = false;
+  uint32_t gen = 0;  // the candidates' list generation (setCandidates)
   bool joinFailed = false;
   bool holdScan = false;          // keep a scan running until finishScan()
   bool scanRunning = false;
@@ -997,11 +1114,11 @@ struct JoinSim {
   void start(uint32_t t = 1000, bool chipUsed = false) {
     now = t;
     j.begin(now, chipUsed);
-    j.setCandidates(cands.data(), static_cast<uint8_t>(cands.size()), now);
+    j.setCandidates(cands.data(), static_cast<uint8_t>(cands.size()), now, gen);
   }
   void setCands(std::vector<WifiJoinCand> c) {
     cands = c;
-    j.setCandidates(cands.data(), static_cast<uint8_t>(cands.size()), now);
+    j.setCandidates(cands.data(), static_cast<uint8_t>(cands.size()), now, gen);
   }
   void finishScan() {
     scanRunning = false;
@@ -1017,6 +1134,8 @@ struct JoinSim {
     memcpy(in.bssid, bssid, 6);
     in.inputBusy = inputBusy;
     in.otaPending = otaPending;
+    in.usbBusy = usbBusy;
+    in.netBusy = netBusy;
     in.joinFailed = joinFailed;
     joinFailed = false;
     const WifiAct a = j.step(in);
@@ -1412,6 +1531,166 @@ static void testJoinErasesDropped() {
   CHECK(o.count(WJA_ERASE_KEPT) == want);
 }
 
+// TIN-1536 item 2: no roam or backup scan, and no move, while the switch's own TLS may be open.
+static void testJoinNetBusy() {
+  JoinSim s;
+  s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Casa"), cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+  s.aps = {ap("Phone", -40)};
+  s.works = {"b"};
+  s.start();
+  CHECK(s.runUntil([&] { return s.on == "b"; }, kWifiBackupAfterMs + 60000, 500));
+  // Busy the whole time: no scan starts, however long.
+  const int scans = s.count(WJA_SCAN);
+  s.netBusy = true;
+  s.runUntil([&] { return false; }, 5 * kWifiBackupScanMs, 1000);
+  CHECK(s.count(WJA_SCAN) == scans);
+  // Quiet: the scan starts at once (it was due), and stops as soon as a request starts.
+  s.netBusy = false;
+  s.holdScan = true;
+  const WifiAct a = s.tick(100);
+  CHECK(a.kind == WJA_SCAN && s.scanRunning);
+  s.netBusy = true;
+  const WifiAct st = s.tick(100);
+  CHECK(st.kind == WJA_SCAN_STOP && !s.scanRunning);
+  // Results that arrive while busy are dropped: the home network is there, but no move.
+  s.aps.push_back(ap("Casa", -50));
+  s.works.insert("p");
+  s.holdScan = false;
+  s.netBusy = false;
+  s.holdScan = true;
+  CHECK(s.tick(100).kind == WJA_SCAN);  // due again at once after the stop
+  s.netBusy = true;
+  s.finishScan();  // completes in the same pass the request starts
+  s.tick(100);
+  CHECK(s.on == "b");
+  const size_t joins = s.joins.size();
+  s.runUntil([&] { return false; }, 3000, 100);
+  CHECK(s.joins.size() == joins);
+  // Quiet again: the scan runs at once and the switch moves.
+  s.holdScan = false;
+  s.netBusy = false;
+  CHECK(s.runUntil([&] { return s.on == "p"; }, 5000, 100));
+
+  // Without a network nothing waits for it: outage scans and joins go on while busy.
+  JoinSim o;
+  o.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Casa")};
+  o.aps = {ap("Casa", -50)};
+  o.works = {"p"};
+  o.netBusy = true;
+  o.start();
+  CHECK(o.runUntil([&] { return o.on == "p"; }, 10000));
+  CHECK(o.count(WJA_SCAN) >= 1);
+}
+
+// TIN-1536 item 1: the migration fallback, a kept primary that is not in the list.
+static void testJoinFallback() {
+  // Only the fallback: joined, and nothing is erased for its role.
+  JoinSim s;
+  s.cands = {cand(kWifiFallbackId, WIFI_ROLE_PRIMARY, false, "Casa", true)};
+  s.aps = {ap("Casa", -50)};
+  s.works = {kWifiFallbackId};
+  s.start();
+  CHECK(s.runUntil([&] { return s.on == kWifiFallbackId; }, 10000));
+  s.runUntil([&] { return false; }, 5000);
+  CHECK(s.count(WJA_ERASE_KEPT) == 0);
+  // With a listed secondary: tried after it, never a roam target, even 30 dB stronger.
+  JoinSim r;
+  r.cands = {cand("s", WIFI_ROLE_SECONDARY, false, "Piso"), cand(kWifiFallbackId, WIFI_ROLE_PRIMARY, false, "Casa", true)};
+  r.aps = {ap("Piso", -85, 1), ap("Casa", -40, 2)};
+  r.works = {"s", kWifiFallbackId};
+  r.start();
+  CHECK(r.runUntil([&] { return r.on == "s"; }, 10000));
+  CHECK(r.joins.front() == "s");
+  r.runUntil([&] { return false; }, 3 * kWifiRoamScanMs, 1000);
+  CHECK(r.on == "s");
+  CHECK(r.count(WJA_SCAN) >= 2);  // it did look
+  // The secondary goes away: the fallback is joined (last resort), still without an erase.
+  r.works.erase("s");
+  r.connected = false;
+  CHECK(r.runUntil([&] { return r.on == kWifiFallbackId; }, 60000, 500));
+  r.runUntil([&] { return false; }, 5000);
+  CHECK(r.count(WJA_ERASE_KEPT) == 0);
+  // The dropped-without-same-role rule (both values): no listed primary, so the fallback looks
+  // like a kept primary of a removed role, yet joining the backup erases nothing for it.
+  JoinSim b;
+  b.cands = {cand(kWifiFallbackId, WIFI_ROLE_PRIMARY, false, "Casa", true), cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+  b.aps = {ap("Phone", -40)};
+  b.works = {"b"};
+  b.start();
+  CHECK(b.runUntil([&] { return b.on == "b"; }, kWifiBackupAfterMs + 60000, 500));
+  b.runUntil([&] { return false; }, 5000);
+  CHECK(b.count(WJA_ERASE_KEPT) == 0);
+  // ...while a real kept credential beside it still goes (kEraseDroppedWithoutSameRole only).
+  JoinSim k;
+  k.cands = {cand(kWifiFallbackId, WIFI_ROLE_PRIMARY, false, "Casa", true), cand("b", WIFI_ROLE_BACKUP, false, "Phone"),
+             cand("ob", WIFI_ROLE_BACKUP, false, "Old", true)};
+  k.aps = {ap("Phone", -40)};
+  k.works = {"b"};
+  k.start();
+  CHECK(k.runUntil([&] { return k.on == "b"; }, kWifiBackupAfterMs + 60000, 500));
+  k.runUntil([&] { return false; }, 5000);
+  CHECK(k.count(WJA_ERASE_KEPT) == (kEraseDroppedWithoutSameRole ? 1 : 0));
+  CHECK(!wifiIdValid(kWifiFallbackId));
+}
+
+// TIN-1536 items 5 and 6: an erase carries the generation it was decided on, and a dropped one is
+// decided again (rearmAfterJoin, or after USB) on the current candidates, only while connected.
+static void testJoinEraseRearm() {
+  JoinSim s;
+  s.gen = 1;
+  s.cands = {cand("c4", WIFI_ROLE_PRIMARY, false, "Casa"), cand("u1", WIFI_ROLE_PRIMARY, false, "Casa", true)};
+  s.aps = {ap("Casa", -50)};
+  s.works = {"c4"};
+  s.start();
+  CHECK(s.runUntil([&] { return s.count(WJA_JOINED) == 1; }, 10000));
+  // The list changes (generation 2) between the decision and its action: the action carries 1.
+  s.gen = 2;
+  s.setCands(s.cands);
+  WifiAct e = s.tick(100);
+  CHECK(e.kind == WJA_ERASE_KEPT && e.gen == 1 && e.role == WIFI_ROLE_PRIMARY);
+  // The glue dropped it (generation moved): re-armed while connected, decided on generation 2.
+  s.j.rearmAfterJoin();
+  e = s.tick(100);
+  CHECK(e.kind == WJA_ERASE_KEPT && e.gen == 2);
+  // Nothing more without a re-arm.
+  const int erases = s.count(WJA_ERASE_KEPT);
+  s.runUntil([&] { return false; }, 5000);
+  CHECK(s.count(WJA_ERASE_KEPT) == erases);
+  // Re-armed, but the link drops in the same step: nothing; and nothing once disconnected.
+  s.j.rearmAfterJoin();
+  s.connected = false;
+  s.works.clear();
+  e = s.tick(100);
+  CHECK(e.kind != WJA_ERASE_KEPT);
+  s.runUntil([&] { return false; }, 5000);
+  CHECK(s.count(WJA_ERASE_KEPT) == erases);
+  // Back on a network with u1 still kept, and the re-arm from before the disconnect still set:
+  // exactly one erase, decided on the current candidates (never two).
+  s.gen = 3;
+  s.setCands(s.cands);
+  s.works = {"c4"};
+  CHECK(s.runUntil([&] { return s.j.state() == WifiJoin::ST_CONNECTED; }, 30000, 500));
+  s.runUntil([&] { return false; }, 5000);
+  CHECK(s.count(WJA_ERASE_KEPT) == erases + 1);
+
+  // Improv takes the radio right after a join: the queued erase is dropped there, and decided
+  // again once the switch is connected after USB.
+  JoinSim u;
+  u.cands = {cand("c4", WIFI_ROLE_PRIMARY, false, "Casa"), cand("u1", WIFI_ROLE_PRIMARY, false, "Casa", true)};
+  u.aps = {ap("Casa", -50)};
+  u.works = {"c4"};
+  u.start();
+  CHECK(u.runUntil([&] { return u.count(WJA_JOINED) == 1; }, 10000));
+  u.usbBusy = true;
+  u.tick(100);
+  u.tick(100);
+  CHECK(u.count(WJA_ERASE_KEPT) == 0);
+  u.usbBusy = false;
+  CHECK(u.runUntil([&] { return u.count(WJA_ERASE_KEPT) == 1; }, 2000));
+  const WifiAct *ue = lastOf(u, WJA_ERASE_KEPT);
+  CHECK(ue && ue->role == WIFI_ROLE_PRIMARY);
+}
+
 int main() {
   testBase64Url();
   testPctDecode();
@@ -1426,6 +1705,8 @@ int main() {
   testParseNetworks();
   testTruncatedBody();
   testNetErrors();
+  testJoinedMark();
+  testKeyDecide();
   testApplyOrder();
   testEraseRules();
   testUsbWrites();
@@ -1441,6 +1722,9 @@ int main() {
   testJoinRestarts();
   testJoinErasesKept();
   testJoinErasesDropped();
+  testJoinNetBusy();
+  testJoinFallback();
+  testJoinEraseRearm();
   printf("test_wifi (kEraseDroppedWithoutSameRole=%d): %d checks, %d failures\n",
          kEraseDroppedWithoutSameRole ? 1 : 0, gChecks, gFailures);
   return gFailures ? 1 : 0;

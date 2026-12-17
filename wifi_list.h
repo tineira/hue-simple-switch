@@ -1,11 +1,13 @@
 #pragma once
 
 // Home Wi-Fi networks: the switch's list of credentials and the rules that change it, with no
-// device includes (test/host builds this file; home_home_wifi.h is the NVS and Wi-Fi glue).
+// device includes (test/host builds this file; home_wifi.h is the NVS and Wi-Fi glue).
 // Contract: console docs/device-api.md, § Home Wi-Fi networks; design TIN-1526 (invariants 5–9).
 //
 // - Each credential is one NVS blob `n_<id>` in namespace `wifi` (wifiCredEncode below); `nrev`
-//   is the applied list revision and `last` the `u` id counter.
+//   is the applied list revision and `last` the `u` id counter. `jn` (since 0.9.1) lists the ids
+//   the switch has joined at least once, comma-separated (wifiJoinedFormat); the blob format is
+//   unchanged, so 0.9.0 reads everything 0.9.1 writes and ignores `jn`.
 // - USB writes (Improv: primary; HUENET: secondary, backup; the migration: primary) take a new
 //   `u` id from the counter, never reused, and set `nrev` to 0 (wifiUsbWrite).
 // - A `networks` list from the poll is checked whole, then opened, then applied in this order:
@@ -37,6 +39,7 @@ struct WifiCred {
   uint8_t role;
   bool next;
   bool kept;  // dropped by the console's list, not erasable yet; not reported in wifi_list
+  bool joined;  // joined at least once (RAM; stored in `jn`, not in the blob)
   uint8_t ssidLen;
   uint8_t ssid[33];
   uint8_t passLen;
@@ -352,9 +355,10 @@ inline WifiApplyResult wifiCheckNetworks(const WifiList &held, const WifiNetList
     r.err = WIFI_APPLY_LIST;
     return r;
   }
-  // A `u` id is the board's own (USB writes): one it does not hold cannot come from the console.
+  // A `u` id is the board's own (USB writes): one it does not hold cannot come from the console,
+  // and the console never seals one (it holds no password for it), held or not.
   for (uint8_t i = 0; i < in.n; i++) {
-    if (in.items[i].id[0] == 'u' && wifiListFind(held, in.items[i].id) < 0) {
+    if (in.items[i].id[0] == 'u' && (in.items[i].hasSealed || wifiListFind(held, in.items[i].id) < 0)) {
       r.err = WIFI_APPLY_LIST;
       return r;
     }
@@ -377,14 +381,14 @@ struct WifiOpener {
 };
 
 // Which of two kept candidates of one role survives (higher wins): the one the switch is on now,
-// then one already kept (it was kept because it had been in use), then the role's current just
-// dropped, then a `next` just dropped (never joined). A credential that never joined never wins
-// over one that did, unless it is the one in use.
+// then one the switch has joined at least once (`joined`, or already kept: it was kept because it
+// had been in use), then the role's current just dropped, then a `next` just dropped. A
+// credential that never joined never wins over one that did, unless it is the one in use.
 inline int wifiKeptRank(const WifiCred &c, bool wasKept, const char *onId) {
   if (onId && onId[0] && strcmp(c.id, onId) == 0) {
     return 3;
   }
-  if (wasKept) {
+  if (wasKept || c.joined) {
     return 2;
   }
   return c.next ? 0 : 1;
@@ -630,13 +634,17 @@ inline WifiUsbErr wifiUsbWrite(WifiList &l, uint8_t role, const uint8_t *ssid, s
   return WIFI_USB_OK;
 }
 
-// Erases the kept credentials of a role (the switch joined a listed one of that role).
-inline bool wifiEraseKept(WifiList &l, uint8_t role, WifiStore &store) {
+// Erases the kept credentials of a role (the switch joined a listed one of that role). *removed
+// (optional) tells whether anything was erased, also when a later erase fails.
+inline bool wifiEraseKept(WifiList &l, uint8_t role, WifiStore &store, bool *removed = nullptr) {
   for (uint8_t i = 0; i < l.n;) {
     const WifiCred &o = l.c[i];
     if (o.kept && o.role == role) {
       if (!store.eraseCred(o.id)) {
         return false;
+      }
+      if (removed) {
+        *removed = true;
       }
       l.c[i] = l.c[l.n - 1];
       wifiWipe(&l.c[l.n - 1], sizeof(WifiCred));
@@ -666,13 +674,16 @@ inline bool wifiDroppedNoSameRole(const WifiList &l, const WifiCred &o) {
 }
 
 // After a successful join (kEraseDroppedWithoutSameRole only): erases those kept credentials,
-// except onId, the one the switch is on now.
-inline bool wifiEraseDroppedNoSameRole(WifiList &l, const char *onId, WifiStore &store) {
+// except onId, the one the switch is on now. *removed as for wifiEraseKept.
+inline bool wifiEraseDroppedNoSameRole(WifiList &l, const char *onId, WifiStore &store, bool *removed = nullptr) {
   for (uint8_t i = 0; i < l.n;) {
     const WifiCred &o = l.c[i];
     if (wifiDroppedNoSameRole(l, o) && !(onId && strcmp(o.id, onId) == 0)) {
       if (!store.eraseCred(o.id)) {
         return false;
+      }
+      if (removed) {
+        *removed = true;
       }
       l.c[i] = l.c[l.n - 1];
       wifiWipe(&l.c[l.n - 1], sizeof(WifiCred));
@@ -682,6 +693,85 @@ inline bool wifiEraseDroppedNoSameRole(WifiList &l, const char *onId, WifiStore 
     i++;
   }
   return true;
+}
+
+// --- `jn`: the ids joined at least once ---
+
+// Room for every slot's id and a comma after each (the last one becomes the NUL).
+static const size_t kWifiJoinedMax = kWifiSlots * 9;
+
+// The ids of l marked joined, in list order, comma-separated, into out (kWifiJoinedMax bytes).
+// Ids not in l (erased since) are left out, so each write also prunes the stored value.
+inline void wifiJoinedFormat(const WifiList &l, char *out, size_t n) {
+  size_t o = 0;
+  if (n) {
+    out[0] = 0;
+  }
+  for (uint8_t i = 0; i < l.n; i++) {
+    if (!l.c[i].joined) {
+      continue;
+    }
+    const size_t len = strlen(l.c[i].id);
+    if (o + (o ? 1 : 0) + len + 1 > n) {
+      return;
+    }
+    if (o) {
+      out[o++] = ',';
+    }
+    memcpy(out + o, l.c[i].id, len);
+    o += len;
+    out[o] = 0;
+  }
+}
+
+// Marks the held ids listed in s (a `jn` value) as joined. Unknown or malformed ids are ignored.
+inline void wifiJoinedParse(const char *s, WifiList &l) {
+  if (!s) {
+    return;
+  }
+  while (*s) {
+    const char *e = strchr(s, ',');
+    const size_t len = e ? static_cast<size_t>(e - s) : strlen(s);
+    if (len >= 1 && len <= 8) {
+      char id[9];
+      memcpy(id, s, len);
+      id[len] = 0;
+      const int i = wifiIdValid(id) ? wifiListFind(l, id) : -1;
+      if (i >= 0) {
+        l.c[i].joined = true;
+      }
+    }
+    if (!e) {
+      return;
+    }
+    s = e + 1;
+  }
+}
+
+// --- The key pair in NVS: use it, create it, or stop (TIN-1536) ---
+
+// One NVS call's outcome, from its esp_err_t (the glue maps it): only NOT_FOUND means "missing".
+enum WifiNvsRes { WIFI_NVS_OK = 0, WIFI_NVS_NOT_FOUND, WIFI_NVS_ERROR };
+enum WifiKeyDecision { WIFI_KEY_USE = 0, WIFI_KEY_CREATE, WIFI_KEY_FAULT };
+
+// Reading `sk`: open the namespace read-only, find the key, read the blob. A new key is created
+// only when NVS says the namespace or the key is not there; any other error, a key of another
+// type or a blob that is not 32 bytes is a fault: nothing is written, the caller reports it, and
+// the next call reads again (a passing error recovers). Never a silent new key.
+inline WifiKeyDecision wifiKeyDecide(WifiNvsRes open, WifiNvsRes find, bool isBlob, WifiNvsRes get, size_t len) {
+  if (open == WIFI_NVS_NOT_FOUND) {
+    return WIFI_KEY_CREATE;
+  }
+  if (open != WIFI_NVS_OK) {
+    return WIFI_KEY_FAULT;
+  }
+  if (find == WIFI_NVS_NOT_FOUND) {
+    return WIFI_KEY_CREATE;
+  }
+  if (find != WIFI_NVS_OK || !isBlob) {
+    return WIFI_KEY_FAULT;
+  }
+  return get == WIFI_NVS_OK && len == 32 ? WIFI_KEY_USE : WIFI_KEY_FAULT;
 }
 
 // --- Register: wifi_list (listed credentials, no passwords, no kept ones) ---

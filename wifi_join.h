@@ -19,19 +19,31 @@
 //   it shows up; a hidden one is tried on the backoff schedule. A failed try goes back to the
 //   backup at once and backs that SSID off (kWifiBackoffFirstMs doubling to kWifiBackoffMaxMs)
 //   until the list changes.
-// - Any input stops a scan that runs while connected.
+// - Any input stops a scan that runs while connected. So does the switch's own network traffic
+//   (netBusy: a console request or update download, a Hue call, a Bridge search): no roam or
+//   backup scan starts, and no move is decided, while one of its TLS sessions may be open. Scans
+//   and joins without a network are not held back (there is no session to cut).
 // - After every successful join (never on leaving a network, so the switch can always go back):
 //   the kept credentials of a home role it joined a listed credential of, and, with
 //   kEraseDroppedWithoutSameRole, a kept backup or removed-role credential it is not on
 //   (WJA_ERASE_KEPT, carried out by home_wifi.h).
 // - Without any network: restart the Wi-Fi driver every kWifiDriverRestartMs, and the chip once
 //   per outage after kWifiChipRestartMs, never while an update waits for its confirmation.
+// - The migration fallback (home_wifi.h, a network the driver still held that could not be
+//   written to NVS) is candidate kWifiFallbackId: a kept primary, so it comes after every listed
+//   home credential, is never a roam target, and never causes or receives an erase.
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include "wifi_cfg.h"
 #include "wifi_seal.h"
+
+// The migration fallback's candidate id. Not a valid credential id (wifiIdValid), so it is never
+// registered, reported in a poll's `wifi`, or stored.
+static const char kWifiFallbackId[] = "~m";
+
+inline bool wifiIsFallbackId(const char *id) { return id && strcmp(id, kWifiFallbackId) == 0; }
 
 struct WifiJoinCand {
   char id[9];
@@ -58,6 +70,7 @@ struct WifiJoinIn {
   bool inputBusy;      // a gesture is under way on some pin
   bool otaPending;     // a freshly installed image waits for its confirmation
   bool usbBusy;        // Improv is joining or scanning: hands off
+  bool netBusy;        // one of the switch's own TLS requests may be open (console, Hue, Bridge search)
   bool joinFailed;     // the driver reported a failed join since the last JOIN action
 };
 
@@ -84,6 +97,7 @@ struct WifiAct {
   uint8_t channel;
   int8_t rssi;
   bool dropped;
+  uint32_t gen;        // WJA_ERASE_KEPT: the candidate generation it was decided on (setCandidates)
   const char *why;
 };
 
@@ -107,13 +121,16 @@ class WifiJoin {
   }
 
   // The list changed (or was loaded). Backoffs reset; an attempt order keeps ids, so a credential
-  // that is gone is skipped when its turn comes.
-  void setCandidates(const WifiJoinCand *c, uint8_t n, uint32_t now) {
+  // that is gone is skipped when its turn comes. gen: the list generation these candidates come
+  // from; an erase decided on them carries it (WifiAct::gen), so the glue drops it if the list
+  // changed in between.
+  void setCandidates(const WifiJoinCand *c, uint8_t n, uint32_t now, uint32_t gen = 0) {
     if (n > kWifiSlots_) {
       n = kWifiSlots_;
     }
     memcpy(cands_, c, sizeof(WifiJoinCand) * n);
     nc_ = n;
+    gen_ = gen;
     nBackoff_ = 0;
     if (state_ == ST_CONNECTED) {
       const int i = find(curId_);
@@ -140,6 +157,10 @@ class WifiJoin {
     enterConnected(now);
     afterJoinPending_ = true;  // checked at the next step, once the new list is loaded
   }
+
+  // An erase the glue could not carry out (the list changed, NVS failed): decide it again from the
+  // current candidates at the next step while connected.
+  void rearmAfterJoin() { afterJoinPending_ = true; }
 
   // Scan results for the scan this machine asked for (ok = false: failed or stopped).
   void onScanDone(const WifiScanAp *aps, uint8_t n, bool ok, uint32_t now) {
@@ -171,6 +192,9 @@ class WifiJoin {
       if (state_ != ST_USB) {
         prevState_ = state_;
         state_ = ST_USB;
+        if (pending_.kind == WJA_ERASE_KEPT) {
+          afterJoinPending_ = true;  // dropped here: decided again once connected after USB
+        }
         pending_ = act(WJA_NONE, "");
         if (scan_ != SC_NONE) {
           scan_ = SC_NONE;
@@ -179,7 +203,7 @@ class WifiJoin {
       }
       return a;
     }
-    if (afterJoinPending_ && state_ == ST_CONNECTED) {
+    if (afterJoinPending_ && state_ == ST_CONNECTED && in.connected) {
       afterJoinPending_ = false;
       const int i = find(curId_);
       if (i >= 0) {
@@ -199,13 +223,12 @@ class WifiJoin {
         lost(now);
       }
     }
-    // A scan while connected stops on any input.
-    if (scan_ != SC_NONE && scan_ != SC_OUTAGE && in.inputBusy) {
+    // A scan while connected stops on any input, and on the switch's own network traffic.
+    if (scan_ != SC_NONE && scan_ != SC_OUTAGE && (in.inputBusy || in.netBusy)) {
       scan_ = SC_NONE;
       // Try again once idle, not a whole interval later.
-      lastRoamScanAt_ = now - kWifiRoamScanMs;
-      lastBackupScanAt_ = now - kWifiBackupScanMs;
-      return act(WJA_SCAN_STOP, "input");
+      rewindScans(now);
+      return act(WJA_SCAN_STOP, in.inputBusy ? "input" : "network busy");
     }
     switch (state_) {
       case ST_CONNECTED:
@@ -336,6 +359,7 @@ class WifiJoin {
   uint32_t leaveTry_;
   bool afterJoinPending_;
   WifiAct pending_;
+  uint32_t gen_;  // generation of cands_ (setCandidates)
 
   static void copyId(char *dst, const char *src) {
     size_t n = strlen(src);
@@ -367,6 +391,12 @@ class WifiJoin {
 
   bool idle(uint32_t now, bool inputBusy) const {
     return !inputBusy && now - lastInputAt_ >= kWifiIdleBeforeScanMs;
+  }
+
+  // A connected scan was stopped or its results dropped: due again at once, once quiet.
+  void rewindScans(uint32_t now) {
+    lastRoamScanAt_ = now - kWifiRoamScanMs;
+    lastBackupScanAt_ = now - kWifiBackupScanMs;
   }
 
   // Strongest AP seen for a candidate's SSID.
@@ -564,11 +594,12 @@ class WifiJoin {
   WifiAct afterJoinErase() const {
     WifiAct e = act(WJA_ERASE_KEPT, "after a join");
     copyId(e.id, curId_);
+    e.gen = gen_;  // decided on these candidates (the glue checks the list is still this one)
     bool any = false;
     for (uint8_t k = 0; k < nc_; k++) {
       const WifiJoinCand &c = cands_[k];
-      if (!c.kept) {
-        continue;
+      if (!c.kept || wifiIsFallbackId(c.id)) {
+        continue;  // the migration fallback is not in the list: nothing to erase
       }
       if (isHome(curRole_) && !curKept_ && c.role == curRole_) {
         e.role = curRole_;  // joined a listed credential of this home role
@@ -606,6 +637,7 @@ class WifiJoin {
       a.role = curRole_;
       a.rssi = in.rssi;
       pending_ = afterJoinErase();
+      afterJoinPending_ = false;  // decided just now, on the current candidates
       return a;
     }
     if (!in.joinFailed && now - attemptAt_ < kWifiJoinAttemptMs) {
@@ -649,9 +681,14 @@ class WifiJoin {
       scan_ = SC_NONE;
       return act(WJA_SCAN_STOP, "scan timeout");
     }
-    // Results of a scan started while connected.
+    // Results of a scan started while connected. Never acted on while the switch's own TLS
+    // traffic may be open: dropped, and the scan is due again once quiet.
     if (scanResultReady_) {
       scanResultReady_ = false;
+      if (in.netBusy) {
+        rewindScans(now);
+        return act(WJA_NONE, "");
+      }
       if (scanResultOk_ && idle(now, in.inputBusy)) {
         if (scanResultKind_ == SC_ROAM) {
           return roamDecision(in);
@@ -664,6 +701,9 @@ class WifiJoin {
     }
     if (scan_ != SC_NONE) {
       return act(WJA_NONE, "");
+    }
+    if (in.netBusy) {
+      return act(WJA_NONE, "");  // no scan starts while a TLS request may be open
     }
     if (isHome(curRole_)) {
       if (in.rssi < kWifiPoorRssi && now - lastRoamScanAt_ >= kWifiRoamScanMs && idle(now, in.inputBusy)) {
