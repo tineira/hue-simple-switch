@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "json_util.h"
+#include "wifi_util.h"
 
 struct OtaOffer {
   char version[16];
@@ -45,10 +46,14 @@ inline bool otaLooksLikeSha(const char *s) {
   return true;
 }
 
-// Any 200 body, whatever its rev. Absent or malformed `ota`: no offer.
+// Any 200 body, whatever its rev. Absent or malformed `ota`, or a body cut short (not one whole
+// JSON object: wifiJsonComplete): no offer.
 inline void otaParseOffer(const char *body) {
   gOtaOfferValid = false;
-  const char *p = body ? strstr(body, "\"ota\":") : nullptr;
+  if (!wifiJsonComplete(body)) {
+    return;
+  }
+  const char *p = strstr(body, "\"ota\":");
   if (!p) {
     return;
   }

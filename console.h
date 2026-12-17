@@ -14,7 +14,7 @@
 #include "home_wifi.h"
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "0.9.0"
+#define FIRMWARE_VERSION "0.9.1"
 #endif
 
 // Fallback cadence when the console sends no X-Poll-Sec (older console).
@@ -232,7 +232,8 @@ inline bool consoleRegister(const HueCreds &c) {
     return false;
   }
 
-  // USB writes this register reports (the next poll waits for a register after one).
+  // USB writes this register reports. Until a register carries the latest one, the next sync
+  // registers first, and a poll's `networks` list is ignored (wifiApplyPending); polls go on.
   const uint32_t usbWrites = gWifiUsbWrites;
   String payload;
   // Fixed part: ~150 bytes of ids plus ~40 per channel (7 channels), the Wi-Fi key and list
@@ -271,10 +272,14 @@ inline bool consoleRegister(const HueCreds &c) {
   return true;
 }
 
-inline void consoleFetchConfig() {
+// true: a complete 2xx poll (a 200 with a whole body, or a 204).
+inline bool consoleFetchConfig() {
   const uint32_t epoch = gNvsEpoch;
+  // A list parsed by an earlier sync that returned before applying it (HUECLR, a re-pair) is
+  // never applied by a later one: it may predate a HUECLR and a new HUENET.
+  gWifiNetPending = false;
   if (!consoleConfigured()) {
-    return;
+    return false;
   }
   recipesLock();
   const uint32_t sentRev = gRecipeRev;
@@ -290,6 +295,13 @@ inline void consoleFetchConfig() {
   unsigned long pollSec = 0;
   const int code = consoleHttp("GET", path, nullptr, &body, &pollSec);
   LOG("console GET config %d rev=%u poll=%lus\n", code, static_cast<unsigned>(sentRev), pollSec);
+  // A 200 whose body was cut short (a timeout mid-body: getString() returns what arrived) is a
+  // network error: it confirms no update, clears no net_error and sets no cadence.
+  if (code == HTTP_CODE_OK && !wifiJsonComplete(body.c_str())) {
+    LOG("console GET config: body cut short (%u bytes), treated as a network error\n",
+        static_cast<unsigned>(body.length()));
+    return false;
+  }
   if (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT) {
     // No header (older console): back to the fallback cadence.
     gConsolePollMs = pollSec ? constrain(pollSec, kPollMinSec, kPollMaxSec) * 1000UL : 0;
@@ -300,7 +312,7 @@ inline void consoleFetchConfig() {
   }
   // Other errors (5xx, network) keep the last delay, so one failure does not push the next poll out.
   if (code == HTTP_CODE_NO_CONTENT) {
-    return;  // Nothing newer than sentRev: keep NVS.
+    return true;  // Nothing newer than sentRev: keep NVS.
   }
   if (code != HTTP_CODE_OK) {
     if (code == HTTP_CODE_UNAUTHORIZED) {
@@ -309,11 +321,11 @@ inline void consoleFetchConfig() {
     if (body.length()) {
       LOGLN(body);
     }
-    return;
+    return false;
   }
 
   if (gNvsEpoch != epoch) {
-    return;
+    return true;
   }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
@@ -328,18 +340,18 @@ inline void consoleFetchConfig() {
   uint32_t rev = 0;
   if (!recipesParseConfig(body.c_str(), &rev)) {
     LOGLN("console config parse failed");
-    return;
+    return true;
   }
   recipesLock();
   if (gNvsEpoch != epoch) {
     recipesUnlock();
-    return;
+    return true;
   }
   const uint32_t localRev = gRecipeRev;
   if (localRev >= rev) {
     recipesUnlock();
     LOG("console rev %u local %u — keep NVS\n", rev, localRev);
-    return;
+    return true;
   }
   recipesApply(gRecipeStage);
   gRecipeRev = rev;
@@ -351,6 +363,7 @@ inline void consoleFetchConfig() {
   }
   LOG("console rev %u — replaced %u recipes, channels=%s\n", gRecipeRev, gRecipeCount,
       gChannelsFromConsole ? "console" : "defaults");
+  return true;
 }
 
 // A Bridge id and a usable key in the loop's published copy.
@@ -402,10 +415,14 @@ inline void consoleDoSync() {
   }
   // Polls go on either way (config, OTA, its confirmation); until that register went through,
   // a `networks` list is ignored (wifiApplyPending) and the next sync registers again.
-  consoleFetchConfig();
+  const bool polled = consoleFetchConfig();
   // `networks` from that poll: opened and applied now that its body is freed.
   if (gNvsEpoch == epoch) {
     wifiApplyPending(epoch);
+  }
+  // After the apply: the loop may now decide a dropped kept-credential erase again.
+  if (polled) {
+    gWifiPollSeq = gWifiPollSeq + 1;
   }
   // The poll's connection is closed and its body freed: the download runs alone (spec §4.1).
   if (gNvsEpoch == epoch && consoleConfigured() && !gHueRepairActive) {
@@ -446,7 +463,9 @@ inline void consoleWorkerTask(void *) {
     if (run) {
       gConsoleLastPollMs = millis();
       gConsolePolledBoot = true;
+      gConsoleNetActive = true;  // the loop's join machine starts no roam or backup scan meanwhile
       consoleDoSync();
+      gConsoleNetActive = false;
     }
     consoleSyncLeave();
     vTaskDelay(pdMS_TO_TICKS(100));

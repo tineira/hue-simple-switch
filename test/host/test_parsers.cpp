@@ -445,6 +445,24 @@ static void testOtaOfferSizeLimits() {
   CHECK(!otaParses("{\"rev\":3,\"ota\":{\"version\":\"0.8.0\""));
 }
 
+// TIN-1536 item 9: a body cut short (a timeout mid-body: HTTPClient::getString returns what
+// arrived) carries no offer, wherever the cut falls, even when the `ota` block itself is whole.
+static void testOtaOfferCutBody() {
+  const std::string block = otaBlock("0.8.0", "/firmware/simple/0.8.0/firmware.bin", kSha, "1234567");
+  const std::string full = otaBody(block);
+  CHECK(otaParses(full));
+  const size_t blockEnd = full.find(block) + block.size();
+  bool any = false;
+  for (size_t cut = 0; cut < full.size(); cut++) {
+    any = any || otaParses(full.substr(0, cut));
+  }
+  CHECK(!any);
+  CHECK(!otaParses(full.substr(0, blockEnd)));  // cut right after the block, inside the body
+  CHECK(!otaParses(full.substr(0, blockEnd - 10)));  // cut inside `ota`
+  CHECK(!otaParses(""));
+  CHECK(!otaParses(full + "x"));  // trailing junk: not one object either
+}
+
 // ---------------------------------------------------------------------------------------------
 // recipes.h: GET /api/device/config body
 
@@ -533,6 +551,25 @@ static void testParseConfigRejects() {
   CHECK(rev == 0);
   CHECK(gRecipeStage.recipeCount == 0);
   CHECK(gRecipeStage.fromConsole);
+}
+
+// TIN-1536 item 9: a cut-short config body is refused whole, wherever the cut falls (inside a
+// recipe, between recipes, after the list), so no recipe set is applied with some missing.
+static void testParseConfigCutBody() {
+  const std::string full = kConfigBody;
+  uint32_t rev = 0;
+  CHECK(recipesParseConfig(full.c_str(), &rev));
+  bool any = false;
+  for (size_t cut = 0; cut < full.size(); cut++) {
+    rev = 77;
+    const bool ok = recipesParseConfig(full.substr(0, cut).c_str(), &rev);
+    any = any || ok || rev != 77;
+  }
+  CHECK(!any);
+  const size_t inRecipes = full.find("\"recipes\":[") + 40;
+  CHECK(!recipesParseConfig(full.substr(0, inRecipes).c_str(), &rev));
+  CHECK(!recipesParseConfig(full.substr(0, full.size() - 1).c_str(), &rev));  // only the last `}` missing
+  CHECK(!recipesParseConfig("", &rev));
 }
 
 static void testParseOldPayload() {
@@ -1140,6 +1177,62 @@ static void testHttpParse() {
   CHECK(code == -1);
 }
 
+// TIN-1352: which probes count as answered (pass 2 skips them), and a TLS failure.
+static void testScanProbeAnswered() {
+  const std::string json = kBridgeProConfig;
+  // Content-Length: whole only once every byte is in, closed or not.
+  const std::string withLen = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(json.size()) + "\r\n\r\n" + json;
+  CHECK(hueHttpResponseComplete(withLen.c_str(), withLen.size(), false));
+  CHECK(!hueHttpResponseComplete(withLen.c_str(), withLen.size() - 1, false));
+  CHECK(!hueHttpResponseComplete(withLen.c_str(), withLen.size() - 1, true));  // cut, then closed
+  // No length of its own (Connection: close): whole when the peer closed, not before.
+  const std::string noLen = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + json;
+  CHECK(!hueHttpResponseComplete(noLen.c_str(), noLen.size(), false));
+  CHECK(hueHttpResponseComplete(noLen.c_str(), noLen.size(), true));
+  // Chunked and closed before the last chunk: cut.
+  const std::string chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n";
+  CHECK(!hueHttpResponseComplete(chunked.c_str(), chunked.size(), true));
+  CHECK(hueHttpResponseComplete((chunked + "0\r\n\r\n").c_str(), chunked.size() + 5, true));
+  // Headers not finished: never whole.
+  const std::string half = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+  CHECK(!hueHttpResponseComplete(half.c_str(), half.size(), true));
+  CHECK(!hueHttpResponseComplete("", 0, true));
+
+  // A 200 counts only when whole; any other status counts as soon as it arrives; no HTTP never.
+  CHECK(hueScanProbeAnswered(200, true));
+  CHECK(!hueScanProbeAnswered(200, false));  // a Bridge slow to send /api/config: pass 2 tries again
+  CHECK(hueScanProbeAnswered(404, false));
+  CHECK(hueScanProbeAnswered(302, true));
+  CHECK(!hueScanProbeAnswered(-1, false));
+  CHECK(!hueScanProbeAnswered(-1, true));
+  // End to end for the probe's two exits: a non-Bridge 200 with Connection: close and no length,
+  // read until the close, counts; the same response cut before the close does not.
+  CHECK(hueScanProbeAnswered(200, hueHttpResponseComplete(noLen.c_str(), noLen.size(), true)));
+  CHECK(!hueScanProbeAnswered(200, hueHttpResponseComplete(noLen.c_str(), noLen.size() - 3, false)));
+
+  // TLS failures: an mbedTLS error, or -1 after the TCP connect's own timeout (a handshake that
+  // ran out its 3 s); a -1 within the TCP timeout is a TCP failure (pass 2 tries the host again).
+  CHECK(hueScanTlsFailed(-0x7780, 40, 1500));   // MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE
+  CHECK(hueScanTlsFailed(-0x0050, 1500, 1500)); // MBEDTLS_ERR_NET_RECV_FAILED
+  CHECK(hueScanTlsFailed(-1, 3050, 1500));      // handshake timeout
+  CHECK(!hueScanTlsFailed(-1, 1520, 1500));     // TCP select timeout
+  CHECK(!hueScanTlsFailed(-1, 3, 1500));        // refused at once
+  CHECK(!hueScanTlsFailed(0, 3050, 1500));      // connected
+  // Pass 2 skips a host marked for either reason.
+  HueScan s;
+  CHECK(hueScanBegin(s, hueIp4(192, 168, 1, 50), hueIp4(255, 255, 255, 0)));
+  hueScanMarkAnswered(s, hueIp4(192, 168, 1, 7));   // TLS failed
+  uint32_t ip = 0;
+  while (hueScanNext(s, &ip)) {
+  }
+  CHECK(hueScanSecondPass(s));
+  bool seen7 = false;
+  while (hueScanNext(s, &ip)) {
+    seen7 = seen7 || ip == hueIp4(192, 168, 1, 7);
+  }
+  CHECK(!seen7);
+}
+
 static void testScanBudgetAndNetwork() {
   // A step starts only if it still ends inside the budget.
   CHECK(hueScanFits(0, 40000, 75));
@@ -1201,6 +1294,8 @@ int main() {
   testOtaOfferBadSha();
   testOtaOfferUrl();
   testOtaOfferSizeLimits();
+  testOtaOfferCutBody();
+  testParseConfigCutBody();
   testScanSlash24();
   testScanWideMaskCappedToOwn24();
   testScanNarrowMasks();
@@ -1209,6 +1304,7 @@ int main() {
   testScanOnlyStoredBridge();
   testBridgeConfigValid();
   testHttpParse();
+  testScanProbeAnswered();
   testScanBudgetAndNetwork();
   testIp4Format();
   if (gFailures) {

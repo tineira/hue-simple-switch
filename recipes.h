@@ -6,6 +6,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include "json_util.h"
+#include "wifi_util.h"
 
 // Recipes and channel settings in NVS: the GPIO only reads this, never Vercel.
 
@@ -287,6 +288,10 @@ inline void recipesParseInto(const char *json, RecipeConfig *cfg) {
 
 inline bool recipesParseConfig(const char *body, uint32_t *revOut) {
   if (!body || !revOut) {
+    return false;
+  }
+  // A body cut short (not one whole JSON object) is no config: its recipes may be missing.
+  if (!wifiJsonComplete(body)) {
     return false;
   }
   if (!jsonHasKey(body, "rev") || !jsonHasKey(body, "recipes")) {

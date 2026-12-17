@@ -21,7 +21,9 @@
 // Bridge: the scan never pairs with another host or another Bridge.
 //
 // When the first pass finds no Bridge, a second pass (hueScanSecondPass) tries the hosts again,
-// except those that already answered HTTP: a host can miss the first pass's short connect (a real
+// except those that already answered HTTP (a whole response, or any status but 200:
+// hueScanProbeAnswered) and those whose probe reached TLS and failed there (hueScanTlsFailed):
+// neither is a Bridge that was missed. A host can miss the first pass's short connect (a real
 // Bridge Pro did, on the first re-pair after a restart). The caller's time budget ends either pass.
 
 static const uint32_t kHueScanWidestMask = 0xFFFFFF00u;
@@ -34,7 +36,7 @@ struct HueScan {
   uint32_t next;   // cursor: next host to hand out
   bool done;
   uint8_t pass;          // 1, or 2 after hueScanSecondPass
-  uint8_t answered[32];  // bit (ip - first): the host answered HTTP, so pass 2 skips it
+  uint8_t answered[32];  // bit (ip - first): the host answered HTTP or failed TLS, so pass 2 skips it
   uint32_t pickIp;  // the accepted Bridge, 0 until one is found
   char pickId[17];
 };
@@ -82,7 +84,7 @@ inline bool hueScanBegin(HueScan &s, uint32_t self, uint32_t mask) {
   return true;
 }
 
-// The host answered an HTTP request (a Bridge or not): pass 2 does not try it again.
+// The host answered an HTTP request (a Bridge or not), or failed TLS: pass 2 does not try it again.
 inline void hueScanMarkAnswered(HueScan &s, uint32_t ip) {
   if (s.first > s.last || ip < s.first || ip > s.last) {
     return;
@@ -254,6 +256,39 @@ inline bool hueHttpComplete(const char *buf, size_t len) {
   }
   const long cl = hueHttpContentLength(buf, off);
   return cl >= 0 && len >= (size_t)off + (size_t)cl;
+}
+
+// The response is whole: by its own length (hueHttpComplete), or, once the peer has closed the
+// connection, a response that has no length of its own (headers in, no Content-Length, not
+// chunked) ends at that close. A cut-off body with a Content-Length or chunks is never whole.
+inline bool hueHttpResponseComplete(const char *buf, size_t len, bool closed) {
+  if (hueHttpComplete(buf, len)) {
+    return true;
+  }
+  if (!closed) {
+    return false;
+  }
+  const long off = hueHttpBodyOffset(buf, len);
+  return off >= 0 && !hueHttpChunked(buf, off) && hueHttpContentLength(buf, off) < 0;
+}
+
+// A probe counts as answered (pass 2 skips the host) only for a whole response, or a status
+// other than 200: a 200 cut off before its body was complete may be a Bridge slow to send it
+// (TIN-1352).
+inline bool hueScanProbeAnswered(int httpCode, bool complete) {
+  return httpCode > 0 && (complete || httpCode != 200);
+}
+
+// The probe's TLS connect failed at the TLS stage, not the TCP one (the host accepted 443 on the
+// step before). sslErr is NetworkClientSecure::lastError(): an mbedTLS error (below -1) comes from
+// the handshake; -1 is either a TCP connect that failed (within its tcpTimeoutMs) or a handshake
+// that ran past its own timeout, told apart by how long connect() took. Pass 2 skips such a host:
+// it does not speak TLS the way a Bridge does (TIN-1352).
+inline bool hueScanTlsFailed(int sslErr, uint32_t connectMs, uint32_t tcpTimeoutMs) {
+  if (sslErr < -1) {
+    return true;
+  }
+  return sslErr == -1 && connectMs > tcpTimeoutMs + 500u;
 }
 
 // Parse a response in buf (len bytes, buf[len] writable). Returns the status code, or -1 if it

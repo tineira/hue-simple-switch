@@ -26,6 +26,9 @@ bool ledPoll(unsigned long now);
 // Defined in hue_worker.h, which the .ino includes later.
 inline void hueWorkerPublishCreds();
 inline bool hueWorkerIdle();
+// Defined in home_wifi.h, which the .ino includes later (through console.h): a Wi-Fi scan of the
+// join machine is running (loop task).
+inline bool wifiScanRunning();
 
 // Re-pair and the console task never run TLS at the same time (one TLS session on the C6).
 // The console task enters a sync only while no re-pair is active (consoleSyncEnter); a re-pair
@@ -34,11 +37,17 @@ inline bool hueWorkerIdle();
 // The wait is short: once gHueRepairActive is set, a running sync stops at its next step
 // (consoleDoSync, hueStreamResource) and an OTA download aborts at its next read (otaDownload);
 // the Hue worker takes no new jobs (hueJobPost) and the queued ones run with the cleared key,
-// which makes no call. What is left is the one call already on the wire: at most a Clip stream
-// (20 s timeout), a console request (15 s) or a Bridge PUT (8 s).
+// which makes no call. What is left is the one call already on the wire: a Clip stream (20 s
+// timeout), a console request (15 s) or a Bridge PUT (8 s) once connected. The TLS handshake
+// itself is bounded only by NetworkClientSecure's default handshake timeout (120 s, core 3.3.12):
+// no client here sets its own except the scan probe (hueScanProbe), so the console, the OTA
+// download, hueHttpKey and hueClipStream can each hold a handshake that long on a bad link.
 inline portMUX_TYPE gHueTlsMux = portMUX_INITIALIZER_UNLOCKED;
 inline volatile bool gHueRepairActive = false;   // loop: HUEPAIR / BOOT-hold session running
-inline volatile bool gConsoleSyncActive = false;  // console task: inside consoleDoSync
+inline volatile bool gConsoleSyncActive = false;  // console task: inside its pass (set every 100 ms)
+// Console task: a sync with requests (consoleDoSync) is running. Read by the loop's Wi-Fi join
+// machine (home_wifi.h): no roam or backup scan while it may hold a TLS session (TIN-1536).
+inline volatile bool gConsoleNetActive = false;
 
 inline bool consoleSyncEnter() {
   portENTER_CRITICAL(&gHueTlsMux);
@@ -508,10 +517,14 @@ inline bool hueScanPortOpen(uint32_t ip) {
 // GET https://<ip>/api/config with every part bounded (see the timing note above), the response
 // read into gHueProbeBuf and capped there, the connection closed after it (Connection: close).
 // True only for a Hue Bridge (hueBridgeConfigValid); its id goes to id (17 bytes). *httpCode is
-// the HTTP status the host answered, or -1 when it gave no HTTP response.
+// the HTTP status the host answered, or -1 when it gave no HTTP response. *complete: the whole
+// response arrived (hueHttpResponseComplete). *tlsFailed: the connect failed at the TLS stage
+// (hueScanTlsFailed).
 // No usbPoll inside: a probe blocks the loop for at most kHueProbeMaxMs.
-inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode) {
+inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode, bool *complete, bool *tlsFailed) {
   *httpCode = -1;
+  *complete = false;
+  *tlsFailed = false;
   const unsigned long start = millis();
   char host[16];
   hueIp4Format(ip, host);
@@ -519,6 +532,10 @@ inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode) {
   client.setInsecure();  // the Bridge's certificate is self-signed (LAN only, as hueHttpKey)
   client.setHandshakeTimeout(kHueProbeHandshakeS);
   if (!client.connect(hueIp4Address(ip), kHueBridgePort, kHueProbeConnectMs)) {
+    char err[8];
+    const int sslErr = client.lastError(err, sizeof(err));  // kept by stop() (ssl_client.cpp)
+    *tlsFailed = hueScanTlsFailed(sslErr, (uint32_t)(millis() - start), (uint32_t)kHueProbeConnectMs);
+    LOG("  scan %s connect failed (%d)%s\n", host, sslErr, *tlsFailed ? ", TLS" : "");
     client.stop();
     return false;
   }
@@ -531,6 +548,7 @@ inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode) {
     return false;
   }
   size_t n = 0;
+  bool closed = false;
   while (n < kHueProbeBufSize - 1 && (unsigned long)(millis() - start) < kHueProbeMaxMs) {
     const int avail = client.available();
     if (avail > 0) {
@@ -548,11 +566,13 @@ inline bool hueScanProbe(uint32_t ip, char *id, int *httpCode) {
       continue;
     }
     if (!client.connected()) {
+      closed = true;  // everything it sent is in the buffer (available() was 0)
       break;
     }
     delay(5);
   }
   client.stop();
+  *complete = hueHttpResponseComplete(gHueProbeBuf, n, closed);
   char *body = nullptr;
   const int code = hueHttpParse(gHueProbeBuf, n, &body);
   *httpCode = code;
@@ -615,8 +635,12 @@ inline void huePairScanStep() {
     }
     char id[17];
     int httpCode = -1;
-    const bool bridge = hueScanProbe(ip, id, &httpCode);
-    if (httpCode > 0) {
+    bool complete = false;
+    bool tlsFailed = false;
+    const bool bridge = hueScanProbe(ip, id, &httpCode, &complete, &tlsFailed);
+    // Pass 2 skips a host that answered (whole, or not a 200) or failed TLS; it tries again one
+    // that gave a cut-off 200 or no answer (TIN-1352).
+    if (hueScanProbeAnswered(httpCode, complete) || tlsFailed) {
       hueScanMarkAnswered(gHueScan, ip);
     }
     if (gHuePairCancel) {
@@ -661,8 +685,10 @@ inline void huePairPollStep();
 // failed, cancelled, HUECLR).
 inline void huePairPoll() {
   if (!gHuePairHold && gHuePairStep != HUE_PAIR_IDLE && !gHuePairCancel &&
-      (hueConsoleSyncRunning() || !hueWorkerIdle())) {
-    return;  // a console sync or a Hue job still holds a TLS session: wait for it
+      (hueConsoleSyncRunning() || !hueWorkerIdle() || wifiScanRunning())) {
+    // A console sync or a Hue job still holds a TLS session, or a Wi-Fi scan is running (the
+    // next wifiLoop pass stops a connected one: huePairBusy() makes the network busy): wait.
+    return;
   }
   huePairPollStep();
   if (gHueRepairActive && gHuePairStep == HUE_PAIR_IDLE) {
