@@ -13,6 +13,7 @@
 #include "channel_input.h"
 #include "hue_jobs.h"
 #include "hue_scan.h"
+#include "wifi_report.h"
 
 #include <algorithm>
 #include <string>
@@ -1275,6 +1276,66 @@ static void testIp4Format() {
   CHECK(hueIp4(192, 168, 1, 2) == 0xC0A80102u);
 }
 
+// --- Wi-Fi report (wifi_report.h; console docs/device-api.md, "Wi-Fi report") ---
+
+static void wifiReportReset() {
+  gWifiReportLinked = false;
+  gWifiReportDrops = 0;
+  gWifiReportReason = -1;
+}
+
+static void testWifiReportDrops() {
+  wifiReportReset();
+  // Failed join attempts before the first IP are not drops.
+  wifiReportOnDisconnected(201, false);
+  wifiReportOnDisconnected(15, false);
+  CHECK(gWifiReportDrops == 0);
+  CHECK(gWifiReportReason == -1);
+  // A working link that ends is one drop, with its reason; the retries after it are not.
+  wifiReportOnGotIp();
+  wifiReportOnDisconnected(200, false);
+  wifiReportOnDisconnected(201, false);
+  CHECK(gWifiReportDrops == 1);
+  CHECK(gWifiReportReason == 200);
+  // Leaving on purpose ends the link without a drop.
+  wifiReportOnGotIp();
+  wifiReportOnDisconnected(8, true);
+  CHECK(gWifiReportDrops == 1);
+  CHECK(gWifiReportReason == 200);
+  wifiReportOnGotIp();
+  wifiReportOnDisconnected(6, false);
+  CHECK(gWifiReportDrops == 2);
+  CHECK(gWifiReportReason == 6);
+  // The count stops at the console's limit.
+  gWifiReportDrops = kWifiReportMax;
+  wifiReportOnGotIp();
+  wifiReportOnDisconnected(200, false);
+  CHECK(gWifiReportDrops == kWifiReportMax);
+}
+
+static void testWifiReportQuery() {
+  char q[96];
+  CHECK(wifiReportQuery(q, sizeof(q), true, -58, 2, 200, 4321));
+  CHECK_STR(q, "&rssi=-58&wifi_drops=2&wifi_reason=200&uptime=4321");
+  // No drop yet: no reason. Off a link: no signal.
+  CHECK(wifiReportQuery(q, sizeof(q), false, -58, 0, -1, 0));
+  CHECK_STR(q, "&wifi_drops=0&uptime=0");
+  // The driver reads 0 or out-of-range values off a link: no signal.
+  CHECK(wifiReportQuery(q, sizeof(q), true, 0, 0, -1, 1));
+  CHECK_STR(q, "&wifi_drops=0&uptime=1");
+  CHECK(wifiReportQuery(q, sizeof(q), true, -128, 0, -1, 1));
+  CHECK_STR(q, "&wifi_drops=0&uptime=1");
+  CHECK(wifiReportQuery(q, sizeof(q), true, -127, 0, 300, 1));
+  CHECK_STR(q, "&rssi=-127&wifi_drops=0&uptime=1");
+  // Up time and counts are capped at the console's limit.
+  CHECK(wifiReportQuery(q, sizeof(q), true, -60, 0xFFFFFFFFu, 8, 0xFFFFFFFFFFULL));
+  CHECK_STR(q, "&rssi=-60&wifi_drops=2000000000&wifi_reason=8&uptime=2000000000");
+  // Too small a buffer: false and empty, never a cut parameter.
+  char tiny[12];
+  CHECK(!wifiReportQuery(tiny, sizeof(tiny), true, -58, 2, 200, 4321));
+  CHECK_STR(tiny, "");
+}
+
 int main() {
   testGetString();
   testGetInt();
@@ -1318,6 +1379,8 @@ int main() {
   testScanProbeAnswered();
   testScanBudgetAndNetwork();
   testIp4Format();
+  testWifiReportDrops();
+  testWifiReportQuery();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;

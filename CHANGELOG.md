@@ -4,6 +4,10 @@ User-facing release notes for the Simple switch (XIAO ESP32-C6 with wired button
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.10.0 — 2026-12-22
+
+- The console can show how the switch's Wi-Fi is doing: the signal where it sits, how many times it lost Wi-Fi since it last started, and why the last time. Open the switch's details on the Switches page. That tells you whether a switch that goes offline now and then has a weak signal where it is, for example one that needs a Wi-Fi access point closer to it.
+
 ### 0.9.1 — 2026-12-17
 
 - The switch looks for a stronger Wi-Fi network only while it is not talking to the console or the Hue Bridge, so a light change, a settings update or a firmware update is no longer cut off by its own search.

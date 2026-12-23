@@ -7,6 +7,7 @@
 #include <Preferences.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <esp_timer.h>
 #include "config.h"
 #include "channels.h"
 #include "recipes.h"
@@ -14,7 +15,7 @@
 #include "home_wifi.h"
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "0.9.1"
+#define FIRMWARE_VERSION "0.10.0"
 #endif
 
 // Fallback cadence when the console sends no X-Poll-Sec (older console).
@@ -291,6 +292,18 @@ inline bool consoleFetchConfig() {
   otaAppendQuery(path);
   char sentNetError[20];
   wifiAppendQuery(path, sentNetError);  // net, wifi, net_error once
+  {
+    // Signal, drops since start, the last drop's reason and up time (console docs/device-api.md,
+    // "Wi-Fi report"). The console ignores them before it knows them, so they go on every poll.
+    char report[96];
+    const bool joined = WiFi.status() == WL_CONNECTED;
+    const uint32_t drops = gWifiReportDrops;  // before the reason (wifi_report.h)
+    const int32_t reason = gWifiReportReason;
+    if (wifiReportQuery(report, sizeof(report), joined, joined ? WiFi.RSSI() : 0, drops, reason,
+                        static_cast<uint64_t>(esp_timer_get_time()) / 60000000ULL)) {
+      path += report;
+    }
+  }
   String body;
   unsigned long pollSec = 0;
   const int code = consoleHttp("GET", path, nullptr, &body, &pollSec);

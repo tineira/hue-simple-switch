@@ -46,6 +46,7 @@
 #include "wifi_cfg.h"
 #include "wifi_util.h"
 #include "wifi_seal.h"
+#include "wifi_report.h"
 #include "wifi_list.h"
 #include "wifi_join.h"
 
@@ -559,14 +560,19 @@ inline bool wifiForgetAll() {
 // --- boot ---
 
 inline void wifiOnDisconnected(arduino_event_id_t, arduino_event_info_t info) {
-  if (info.wifi_sta_disconnected.reason == WIFI_REASON_ASSOC_LEAVE) {
+  const bool ownLeave = info.wifi_sta_disconnected.reason == WIFI_REASON_ASSOC_LEAVE;
+  wifiReportOnDisconnected(info.wifi_sta_disconnected.reason, ownLeave);
+  if (ownLeave) {
     return;  // our own leave
   }
   gWifiDiscAt = millis();
   gWifiDiscCount = gWifiDiscCount + 1;
 }
 
-inline void wifiOnGotIp(arduino_event_id_t, arduino_event_info_t) { gWifiGotIpCount = gWifiGotIpCount + 1; }
+inline void wifiOnGotIp(arduino_event_id_t, arduino_event_info_t) {
+  gWifiGotIpCount = gWifiGotIpCount + 1;
+  wifiReportOnGotIp();
+}
 
 // Setup, before the first usbPoll: nothing may touch the driver's config before the migration.
 inline void wifiBegin() {
