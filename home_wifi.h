@@ -17,6 +17,9 @@
 //   kept in RAM as a fallback candidate (gWifiFallback, kWifiFallbackId) so the switch still
 //   joins it; the driver's copy stays, so the next boot migrates again. While the fallback is in
 //   use the switch registers no key or list and ignores the console's lists.
+// - A gesture's request without an answer from the Bridge (hue.h) goes to the join machine, which
+//   may look for a better access point at once. While the machine moves, gWifiMoving makes the Hue
+//   worker wait for the link instead of skipping a press.
 // - The join machine holds back roam and backup scans while one of the switch's own TLS requests
 //   may be open (gConsoleNetActive, the Hue worker, a Bridge search): read-only checks, no claim.
 // - Tasks: the loop runs the join machine, USB writes and kept-credential erases; the console
@@ -34,6 +37,7 @@
 #include <esp_system.h>
 #include <esp_attr.h>
 #include <esp_ota_ops.h>
+#include <esp_timer.h>
 #include <nvs.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -121,6 +125,16 @@ inline volatile uint32_t gWifiGotIpCount = 0;
 inline uint32_t gWifiGotIpBase = 0;
 inline bool gWifiBeginFailed = false;
 RTC_NOINIT_ATTR static uint32_t gWifiOutageRestart;
+
+// Time on each access point (wifi_report.h). Written by the Wi-Fi event task (joins and drops, at
+// once) and the loop (one reading a second), read by the console task, all under gWifiApMux.
+inline portMUX_TYPE gWifiApMux = portMUX_INITIALIZER_UNLOCKED;
+inline WifiApTimes gWifiAp;          // zero: no Wi-Fi since the start
+inline uint32_t gWifiApEvents = 0;   // events so far: a loop reading older than the last one is dropped
+inline uint32_t gWifiApReadAt = 0;   // loop task only
+inline uint8_t gWifiApLogged[3];     // loop task only: last access point in the debug log
+
+inline uint64_t wifiUpUs() { return static_cast<uint64_t>(esp_timer_get_time()); }
 
 inline void wifiLock() { xSemaphoreTake(gWifiMux, portMAX_DELAY); }
 inline void wifiUnlock() { xSemaphoreGive(gWifiMux); }
@@ -554,6 +568,13 @@ inline bool wifiForgetAll() {
   }
   // eraseap: blank the driver's RAM config too (storage is RAM: nothing reaches flash).
   WiFi.disconnect(false, true);
+  // After leaving, so no reading of the old link comes in again: the next home gets none of its
+  // access points or times.
+  const uint32_t boot = esp_random();
+  portENTER_CRITICAL(&gWifiApMux);
+  gWifiApEvents++;
+  wifiApReset(gWifiAp, boot, wifiUpUs());
+  portEXIT_CRITICAL(&gWifiApMux);
   return cleared && driver;
 }
 
@@ -562,6 +583,10 @@ inline bool wifiForgetAll() {
 inline void wifiOnDisconnected(arduino_event_id_t, arduino_event_info_t info) {
   const bool ownLeave = info.wifi_sta_disconnected.reason == WIFI_REASON_ASSOC_LEAVE;
   wifiReportOnDisconnected(info.wifi_sta_disconnected.reason, ownLeave);
+  portENTER_CRITICAL(&gWifiApMux);
+  gWifiApEvents++;
+  wifiApLeave(gWifiAp, wifiUpUs());
+  portEXIT_CRITICAL(&gWifiApMux);
   if (ownLeave) {
     return;  // our own leave
   }
@@ -572,6 +597,53 @@ inline void wifiOnDisconnected(arduino_event_id_t, arduino_event_info_t info) {
 inline void wifiOnGotIp(arduino_event_id_t, arduino_event_info_t) {
   gWifiGotIpCount = gWifiGotIpCount + 1;
   wifiReportOnGotIp();
+  wifi_ap_record_t r;
+  if (esp_wifi_sta_get_ap_info(&r) != ESP_OK) {
+    return;  // gone again already, or the loop's next reading has it
+  }
+  portENTER_CRITICAL(&gWifiApMux);
+  gWifiApEvents++;
+  wifiApJoined(gWifiAp, wifiUpUs(), r.bssid, r.rssi);
+  portEXIT_CRITICAL(&gWifiApMux);
+}
+
+inline uint32_t wifiApEventCount() {
+  portENTER_CRITICAL(&gWifiApMux);
+  const uint32_t n = gWifiApEvents;
+  portEXIT_CRITICAL(&gWifiApMux);
+  return n;
+}
+
+// Loop task: once a second, what the driver says now (it also catches an access point the driver
+// changed by itself, and a link that ended without an event). `events` is wifiApEventCount() from
+// before the reading: an event since then knows better.
+inline void wifiApRead(uint32_t now, uint32_t events, bool joined, const wifi_ap_record_t &r) {
+  if (now - gWifiApReadAt < 1000) {
+    return;
+  }
+  gWifiApReadAt = now;
+  portENTER_CRITICAL(&gWifiApMux);
+  if (events == gWifiApEvents) {
+    if (joined) {
+      wifiApJoined(gWifiAp, wifiUpUs(), r.bssid, r.rssi);
+    } else {
+      wifiApLeave(gWifiAp, wifiUpUs());
+    }
+  }
+  portEXIT_CRITICAL(&gWifiApMux);
+  if (joined && memcmp(gWifiApLogged, r.bssid + 3, 3) != 0) {
+    memcpy(gWifiApLogged, r.bssid + 3, 3);
+    LOG("wifi: access point %02x%02x%02x rssi %d\n", r.bssid[3], r.bssid[4], r.bssid[5], r.rssi);
+  }
+}
+
+// Console task: the totals up to now, copied in one piece.
+inline WifiApTimes wifiApSnapshot() {
+  portENTER_CRITICAL(&gWifiApMux);
+  wifiApTick(gWifiAp, wifiUpUs());
+  const WifiApTimes a = gWifiAp;
+  portEXIT_CRITICAL(&gWifiApMux);
+  return a;
 }
 
 // Setup, before the first usbPoll: nothing may touch the driver's config before the migration.
@@ -584,6 +656,7 @@ inline void wifiBegin() {
   WiFi.setAutoReconnect(false);
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  gWifiAp.boot = esp_random();  // the radio is on: true random
   WiFi.onEvent(wifiOnDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.onEvent(wifiOnGotIp, ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
@@ -737,6 +810,8 @@ inline void wifiCollectScan(uint32_t now) {
     a.rssi = r->rssi;
     memcpy(a.bssid, r->bssid, 6);
     a.channel = r->primary;
+    LOG("wifi: seen %s access point %02x%02x%02x channel %u rssi %d\n", reinterpret_cast<const char *>(a.ssid),
+        a.bssid[3], a.bssid[4], a.bssid[5], a.channel, a.rssi);
     if (na < WifiJoin::kMaxAps) {
       aps[na++] = a;
     } else {
@@ -806,6 +881,18 @@ inline void wifiTryEraseKept() {
   }
 }
 
+// The access point of an action for the debug log: its last three bytes, or "any".
+struct WifiApText {
+  char s[7];
+};
+inline WifiApText wifiActAp(const WifiAct &a) {
+  WifiApText t = {"any"};
+  if (a.haveAp) {
+    snprintf(t.s, sizeof(t.s), "%02x%02x%02x", a.bssid[3], a.bssid[4], a.bssid[5]);
+  }
+  return t;
+}
+
 inline void wifiDoJoin(const WifiAct &a) {
   static uint8_t ssid[33];
   static char pass[65];
@@ -835,8 +922,9 @@ inline void wifiDoJoin(const WifiAct &a) {
     gWifiBeginFailed = true;  // gone meanwhile: the machine moves on
     return;
   }
-  LOG("wifi: join %s (%s) %s rssi %d: %s\n", reinterpret_cast<const char *>(ssid), wifiRoleName(a.role), a.id,
-      a.haveAp ? a.rssi : 0, a.why ? a.why : "");
+  LOG("wifi: %s %s (%s) %s access point %s rssi %d: %s\n", gWifiMoving ? "move to" : "join",
+      reinterpret_cast<const char *>(ssid), wifiRoleName(a.role), a.id, wifiActAp(a).s, a.haveAp ? a.rssi : 0,
+      a.why ? a.why : "");
   // Leave the old network first; if it is still up, this attempt fails (never credited to it).
   if (WiFi.status() == WL_CONNECTED && (!WiFi.disconnect(false, false) || WiFi.status() == WL_CONNECTED)) {
     wifiWipe(pass, sizeof(pass));
@@ -886,18 +974,25 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
   WifiJoinIn in;
   memset(&in, 0, sizeof(in));
   in.now = now;
-  in.connected = WiFi.status() == WL_CONNECTED;
+  const uint32_t apEvents = wifiApEventCount();
+  wifi_ap_record_t rec = {};
+  const bool up = WiFi.status() == WL_CONNECTED;
+  const bool haveRec = up && esp_wifi_sta_get_ap_info(&rec) == ESP_OK;
+  if (!up || haveRec) {
+    wifiApRead(now, apEvents, up, rec);
+  }
+  in.connected = up;
   if (gWifiJoin.state() == WifiJoin::ST_ATTEMPT && gWifiGotIpCount == gWifiGotIpBase) {
     in.connected = false;  // up, but not from this attempt's own IP yet
   }
-  if (in.connected) {
-    const int32_t rssi = WiFi.RSSI();
-    in.rssi = static_cast<int8_t>(rssi < -127 ? -127 : rssi > 0 ? 0 : rssi);
-    const uint8_t *b = WiFi.BSSID();
-    if (b) {
-      memcpy(in.bssid, b, 6);
-    }
+  if (in.connected && haveRec) {
+    in.rssi = rec.rssi;
+    memcpy(in.bssid, rec.bssid, 6);
+    in.channel = rec.primary;
   }
+  // Taken every pass, whatever the state: never an old one later.
+  in.hueNoAnswer = gHueNoAnswer.exchange(false);
+  in.hueAnswered = gHueAnswered.exchange(false);
   in.inputBusy = gInputsBusy;
   in.otaPending = wifiOtaPending();
   in.usbBusy = usbBusy;
@@ -916,6 +1011,9 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
     in.joinFailed = true;
   }
   const WifiAct a = gWifiJoin.step(in);
+  // Before the action leaves the network: from here a new gesture waits for the move. A job posted
+  // earlier made netBusy true, so the move was not decided.
+  gWifiMoving = gWifiJoin.moving();
   switch (a.kind) {
     case WJA_NONE:
       break;
@@ -926,7 +1024,8 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
       } else {
         gWifiScanActive = true;
       }
-      LOG("wifi: scan (%s)\n", a.why);
+      LOG("wifi: scan (%s) on %02x%02x%02x rssi %d, smoothed %d\n", a.why, in.bssid[3], in.bssid[4], in.bssid[5],
+          in.rssi, gWifiJoin.signal());
       break;
     case WJA_SCAN_STOP:
       if (gWifiScanActive) {
@@ -940,14 +1039,14 @@ inline void wifiLoop(unsigned long nowMs, bool usbBusy) {
       wifiDoJoin(a);
       break;
     case WJA_JOIN_FAILED:
-      LOG("wifi: join %s failed: %s\n", a.id, a.why);
+      LOG("wifi: join %s access point %s failed: %s\n", a.id, wifiActAp(a).s, a.why);
       WiFi.disconnect(false, false);  // stop the attempt: a late success would not be ours
       break;
     case WJA_JOINED:
       wifiSetOnId(wifiIsFallbackId(a.id) ? "" : a.id);  // the fallback has no id the console knows
       snprintf(gWifiMarkId, sizeof(gWifiMarkId), "%s", a.id);
       gWifiOutageRestart = 0;
-      LOG("wifi: on %s (%s) rssi %d\n", a.id, wifiRoleName(a.role), a.rssi);
+      LOG("wifi: on %s (%s) access point %s rssi %d\n", a.id, wifiRoleName(a.role), wifiActAp(a).s, a.rssi);
       break;
     case WJA_ERASE_KEPT:
       gWifiErasePending = true;

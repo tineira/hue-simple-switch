@@ -1336,6 +1336,149 @@ static void testWifiReportQuery() {
   CHECK_STR(tiny, "");
 }
 
+// --- Time on each access point (wifi_report.h; contract tineira/hue-switch-console#124) ---
+
+static const uint64_t kSec = 1000000ULL;
+
+static std::string apQuery(const WifiApTimes &a) {
+  char q[kWifiApQueryMax];
+  CHECK(wifiApQuery(q, sizeof(q), a));
+  return q;
+}
+
+static uint64_t apTotal(const WifiApTimes &a) {
+  uint64_t n = static_cast<uint64_t>(a.noWifi) + a.other.sec + a.waiting;
+  for (uint8_t i = 0; i < a.n; i++) {
+    n += a.t[i].sec;
+    CHECK(a.t[i].sum <= static_cast<uint64_t>(a.t[i].sec) * 127);
+  }
+  return n;
+}
+
+static void testWifiApTimes() {
+  const uint8_t b1[6] = {0x11, 0x22, 0x33, 0xAA, 0xBB, 0x01};
+  const uint8_t b2[6] = {0x11, 0x22, 0x33, 0xAA, 0xBB, 0x02};
+  WifiApTimes a = {};
+  a.boot = 0x00C0FFEE;
+  // Before the first join: no `ap`, no `aps`.
+  wifiApTick(a, 7 * kSec + 900000);
+  CHECK_STR(apQuery(a).c_str(), "&boot=00c0ffee&no_wifi=7");
+  // Joined, under one full second: `ap` but still no `aps`. Only the last three bytes are sent.
+  wifiApJoined(a, 8 * kSec, b1, -70);
+  CHECK_STR(apQuery(a).c_str(), "&boot=00c0ffee&ap=aabb01&no_wifi=8");
+  // Seconds at each signal, whole ones only.
+  wifiApJoined(a, 18 * kSec, b1, -80);
+  wifiApTick(a, 20 * kSec + 999999);
+  CHECK_STR(apQuery(a).c_str(), "&boot=00c0ffee&ap=aabb01&aps=aabb01.12.860&no_wifi=8");
+  // A change the driver made without a new IP is seen in the reading.
+  wifiApJoined(a, 30 * kSec, b2, -60);
+  wifiApLeave(a, 40 * kSec);
+  wifiApTick(a, 45 * kSec);
+  CHECK_STR(apQuery(a).c_str(), "&boot=00c0ffee&aps=aabb01.22.1660,aabb02.10.600&no_wifi=13");
+  CHECK(apTotal(a) == 45);
+  // A clock that did not advance, or a late caller, changes nothing.
+  wifiApTick(a, 44 * kSec);
+  CHECK(apTotal(a) == 45);
+  // No reading yet: the seconds wait for it, and are never credited at 0 dBm.
+  WifiApTimes w = {};
+  wifiApJoined(w, 5 * kSec, b1, 0);
+  wifiApTick(w, 9 * kSec);
+  CHECK(w.waiting == 4 && w.n == 0);
+  wifiApJoined(w, 9 * kSec, b1, -50);
+  CHECK(w.waiting == 0 && w.n == 1 && w.t[0].sec == 4 && w.t[0].sum == 200);
+  wifiApLeave(w, 10 * kSec);
+  wifiApJoined(w, 10 * kSec, b1, 0);
+  wifiApLeave(w, 12 * kSec);  // never a reading: the average so far
+  CHECK(w.t[0].sec == 7 && w.t[0].sum == 350);
+  wifiApJoined(w, 12 * kSec, b2, 0);
+  wifiApLeave(w, 14 * kSec);  // nor an average: no Wi-Fi
+  CHECK(w.n == 1 && w.noWifi == 7 && apTotal(w) == 14);
+  // Past 49 days (millis() would have wrapped) in one call.
+  wifiApJoined(w, 14 * kSec, b1, -50);
+  wifiApTick(w, 14 * kSec + 60ULL * 86400ULL * kSec);
+  CHECK(w.t[0].sec == 7 + 60u * 86400u && apTotal(w) == 14 + 60ULL * 86400ULL);
+  // Hundreds of short stays with fractions: every second is still counted once.
+  WifiApTimes f = {};
+  uint64_t t = 0;
+  for (int i = 0; i < 999; i++) {
+    t += 370000 + (i * 7919) % 1300000;
+    if (i % 3 == 0) wifiApLeave(f, t);
+    else wifiApJoined(f, t, i % 3 == 1 ? b1 : b2, -(40 + i % 60));
+  }
+  wifiApTick(f, t);
+  CHECK(apTotal(f) == t / kSec);
+}
+
+static void testWifiApSlots() {
+  // Seven access points: the one with the least time makes room, its totals go to `other`.
+  WifiApTimes a = {};
+  uint8_t b[6] = {1, 2, 3, 0, 0, 0};
+  uint64_t t = 0;
+  const int stay[7] = {60, 50, 5, 40, 30, 20, 10};
+  for (int i = 0; i < 7; i++) {
+    b[5] = static_cast<uint8_t>(i + 1);
+    wifiApJoined(a, t * kSec, b, -70);
+    t += stay[i];
+    wifiApTick(a, t * kSec);
+  }
+  CHECK(a.n == kWifiApSlots && a.other.sec == 5 && a.other.sum == 350);
+  CHECK_STR(apQuery(a).c_str(),
+            "&boot=00000000&ap=000007&aps=000001.60.4200,000002.50.3500,000007.10.700,000004.40.2800,"
+            "000005.30.2100,000006.20.1400,other.5.350&no_wifi=0");
+  // The one let go comes back: from zero, its old seconds stay in `other`; the current one stays.
+  b[5] = 3;
+  wifiApJoined(a, t * kSec, b, -60);
+  wifiApTick(a, (t + 2) * kSec);
+  const int k = wifiApFind(a, b + 3);
+  CHECK(k >= 0 && a.t[k].sec == 2 && a.t[k].sum == 120);
+  CHECK(a.other.sec == 15);
+  CHECK(apTotal(a) == t + 2);
+}
+
+static void testWifiApReset() {
+  // HUECLR while joined, with every slot and `other` in use: a new boot number, nothing of the old
+  // home, and the time before it is not counted again.
+  WifiApTimes a = {};
+  a.boot = 1;
+  uint8_t b[6] = {1, 2, 3, 0, 0, 0};
+  for (uint8_t i = 0; i < 8; i++) {
+    b[5] = i;
+    wifiApJoined(a, (100 + i * 10) * kSec, b, -70);
+  }
+  wifiApTick(a, 200 * kSec);
+  CHECK(a.n == kWifiApSlots && a.other.sec > 0 && a.noWifi == 100);
+  wifiApReset(a, 0xABCDEF01u, 205 * kSec);
+  CHECK_STR(apQuery(a).c_str(), "&boot=abcdef01&no_wifi=0");
+  // The old link's disconnect event comes after it: still nothing.
+  wifiApLeave(a, 206 * kSec);
+  b[5] = 0x42;
+  wifiApJoined(a, 210 * kSec, b, -60);
+  wifiApTick(a, 213 * kSec);
+  CHECK_STR(apQuery(a).c_str(), "&boot=abcdef01&ap=000042&aps=000042.3.180&no_wifi=5");
+}
+
+static void testWifiApQuerySize() {
+  // The worst case fits exactly; one byte less gives an empty string, never a cut list.
+  WifiApTimes a = {};
+  a.boot = 0xFFFFFFFFu;
+  a.on = true;
+  a.n = kWifiApSlots;
+  memset(a.cur, 0xFF, 3);
+  a.noWifi = 0xFFFFFFFFu;
+  for (uint8_t i = 0; i < kWifiApSlots; i++) {
+    memset(a.t[i].ap, 0xF0 + i, 3);
+    a.t[i].sec = 0xFFFFFFFFu;
+    a.t[i].sum = UINT64_MAX;
+  }
+  a.other.sec = 0xFFFFFFFFu;
+  a.other.sum = UINT64_MAX;
+  const std::string q = apQuery(a);
+  CHECK(q.size() + 1 <= kWifiApQueryMax && q.size() + 2 >= kWifiApQueryMax);
+  std::vector<char> small(q.size());
+  CHECK(!wifiApQuery(small.data(), small.size(), a));
+  CHECK_STR(small.data(), "");
+}
+
 int main() {
   testGetString();
   testGetInt();
@@ -1381,6 +1524,10 @@ int main() {
   testIp4Format();
   testWifiReportDrops();
   testWifiReportQuery();
+  testWifiApTimes();
+  testWifiApSlots();
+  testWifiApReset();
+  testWifiApQuerySize();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;

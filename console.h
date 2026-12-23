@@ -15,7 +15,7 @@
 #include "home_wifi.h"
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "0.10.0"
+#define FIRMWARE_VERSION "0.11.0"
 #endif
 
 // Fallback cadence when the console sends no X-Poll-Sec (older console).
@@ -302,6 +302,11 @@ inline bool consoleFetchConfig() {
     if (wifiReportQuery(report, sizeof(report), joined, joined ? WiFi.RSSI() : 0, drops, reason,
                         static_cast<uint64_t>(esp_timer_get_time()) / 60000000ULL)) {
       path += report;
+    }
+    // Time on each access point and without Wi-Fi, as totals since the start (contract #124).
+    char apTime[kWifiApQueryMax];
+    if (wifiApQuery(apTime, sizeof(apTime), wifiApSnapshot())) {
+      path += apTime;
     }
   }
   String body;
