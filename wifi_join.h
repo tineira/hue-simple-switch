@@ -12,9 +12,32 @@
 //   home credentials the scan did not see (hidden SSIDs, tried directly); then kept (dropped)
 //   home credentials; then, only once every home network has been down for kWifiBackupAfterMs
 //   (or there is no home credential at all), the backup.
-// - On a home network with a poor signal: scan every kWifiRoamScanMs, only after
-//   kWifiIdleBeforeScanMs without input, and move to a listed home network at least
-//   kWifiRoamMarginDb stronger, only while idle.
+// - On a home network with a poor signal (smoothed, below kWifiPoorRssi): scan after
+//   kWifiRoamScanMs, doubling up to kWifiRoamScanMaxMs while nothing better shows, only after
+//   kWifiIdleBeforeScanMs without input, and move, only while idle, to an access point of a
+//   listed home network at least kWifiRoamMarginDb stronger than the smoothed signal.
+// - No back-and-forth: one scan reading is noisy, so the same access point must show its advantage
+//   in kWifiRoamLooks scans in a row, kWifiRoamConfirmMs apart (kWifiRoamLooksStrong for one
+//   kWifiRoamStrongDb stronger). After a move the switch stays kWifiMoveHoldMs,
+//   doubling up to kWifiMoveHoldMaxMs while moves keep coming: this bounds the case noise does not
+//   explain, two access points that each look 10 dB better from the other one.
+// - Access points that failed (apFail_, one record per credential and BSSID):
+//   - a refused join tries another access point of that network next (once per pass and
+//     credential), and later passes start with the one with the fewest failures. That counts for
+//     kWifiJoinFailKeepMs after the last refusal only: an access point that was just starting gets
+//     its chance at the next outage, and one that always refuses costs one try each time;
+//   - a failed move goes straight back to the access point it left, and keeps the target out of
+//     moves for kWifiRoamWindowMs, doubling up to kWifiRoamWindowMaxMs.
+//     The doubling starts over kWifiApFailForgetMs after the last failed move.
+//   A record also ends when that credential joins there.
+// - A press whose request got no answer from the Bridge (WifiJoinIn::hueNoAnswer), with a poor
+//   signal: scan without the wait for kWifiIdleBeforeScanMs. It still waits for the inputs and
+//   the switch's own requests to be quiet, and input still stops it. The gap between finished ones
+//   doubles until the Bridge answers, and a second move needs an answer since the last one (or
+//   the hold to end): a Bridge that is off cannot keep the switch scanning or moving.
+// - An installed update that waits for its confirmation holds back every scan and move for
+//   kWifiOtaHoldMs after a join: by then the console is not reachable from there, and another
+//   network may be what it needs. (The download itself is netBusy: never a scan or move.)
 // - On the backup: scan every kWifiBackupScanMs (same idle rule) and try a home network as soon as
 //   it shows up; a hidden one is tried on the backoff schedule. A failed try goes back to the
 //   backup at once and backs that SSID off (kWifiBackoffFirstMs doubling to kWifiBackoffMaxMs)
@@ -67,11 +90,14 @@ struct WifiJoinIn {
   bool connected;      // associated with an IP
   int8_t rssi;         // while connected
   uint8_t bssid[6];    // while connected
+  uint8_t channel;     // while connected
   bool inputBusy;      // a gesture is under way on some pin
   bool otaPending;     // a freshly installed image waits for its confirmation
   bool usbBusy;        // Improv is joining or scanning: hands off
   bool netBusy;        // one of the switch's own TLS requests may be open (console, Hue, Bridge search)
   bool joinFailed;     // the driver reported a failed join since the last JOIN action
+  bool hueNoAnswer;    // a gesture's request to the Bridge got no answer since the last step
+  bool hueAnswered;    // one got an answer (an HTTP error is an answer)
 };
 
 enum WifiActKind {
@@ -79,8 +105,8 @@ enum WifiActKind {
   WJA_SCAN,            // start an all-channel scan (async)
   WJA_SCAN_STOP,       // stop the running scan (input while connected, or USB)
   WJA_JOIN,            // join id (at bssid/channel when haveAp), leaving the current network first
-  WJA_JOIN_FAILED,     // the attempt at id failed (log only)
-  WJA_JOINED,          // now on id (log; persist "not in an outage")
+  WJA_JOIN_FAILED,     // the attempt at id (at bssid when haveAp) failed (log only)
+  WJA_JOINED,          // now on id at bssid (log; persist "not in an outage")
   WJA_ERASE_KEPT,      // after a join: erase the kept credentials of `role` (a listed one of that
                        // home role was joined; 0: none) and, if `dropped`, the kept backup and
                        // removed-role credentials except `id` (kEraseDroppedWithoutSameRole)
@@ -104,7 +130,7 @@ struct WifiAct {
 class WifiJoin {
  public:
   enum State { ST_IDLE = 0, ST_START, ST_SCAN, ST_ATTEMPT, ST_GAP, ST_CONNECTED, ST_USB };
-  enum Purpose { P_CYCLE = 0, P_ROAM, P_LEAVE_BACKUP };
+  enum Purpose { P_CYCLE = 0, P_ROAM, P_ROAM_BACK, P_LEAVE_BACKUP };
   enum ScanKind { SC_NONE = 0, SC_OUTAGE, SC_ROAM, SC_BACKUP };
 
   static const uint8_t kMaxAps = 16;
@@ -117,6 +143,7 @@ class WifiJoin {
     homeDownSince_ = now;
     lastInputAt_ = now;
     chipRestartUsed_ = chipRestartUsed;
+    roamGapMs_ = kWifiRoamScanMs;
     state_ = ST_START;
   }
 
@@ -132,6 +159,11 @@ class WifiJoin {
     nc_ = n;
     gen_ = gen;
     nBackoff_ = 0;
+    for (uint8_t i = 0; i < kWifiApFailMax; i++) {
+      if (apFail_[i].used && find(apFail_[i].id) < 0) {
+        apFail_[i].used = false;  // a record goes with its credential
+      }
+    }
     if (state_ == ST_CONNECTED) {
       const int i = find(curId_);
       if (i >= 0) {
@@ -154,6 +186,7 @@ class WifiJoin {
     const int i = find(id);
     curRole_ = i >= 0 ? cands_[i].role : static_cast<uint8_t>(WIFI_ROLE_PRIMARY);
     curKept_ = i >= 0 && cands_[i].kept;
+    avgSet_ = false;
     enterConnected(now);
     afterJoinPending_ = true;  // checked at the next step, once the new list is loaded
   }
@@ -187,6 +220,11 @@ class WifiJoin {
     if (in.inputBusy) {
       lastInputAt_ = now;
     }
+    expire(now);
+    noteHue(in);
+    if (state_ == ST_CONNECTED && in.connected) {
+      noteSignal(in);
+    }
     // Improv owns the radio while it joins or scans.
     if (in.usbBusy) {
       if (state_ != ST_USB) {
@@ -196,6 +234,8 @@ class WifiJoin {
           afterJoinPending_ = true;  // dropped here: decided again once connected after USB
         }
         pending_ = act(WJA_NONE, "");
+        purpose_ = P_CYCLE;  // a move it cuts is over: Improv or a new pass decides the network
+        urgentScan_ = false;
         if (scan_ != SC_NONE) {
           scan_ = SC_NONE;
           return act(WJA_SCAN_STOP, "usb");
@@ -226,8 +266,12 @@ class WifiJoin {
     // A scan while connected stops on any input, and on the switch's own network traffic.
     if (scan_ != SC_NONE && scan_ != SC_OUTAGE && (in.inputBusy || in.netBusy)) {
       scan_ = SC_NONE;
-      // Try again once idle, not a whole interval later.
-      rewindScans(now);
+      // Try again once idle, not a whole interval later. One for a press waits for its gap.
+      if (urgentScan_) {
+        urgentCut(now);
+      } else {
+        rewindScans(now);
+      }
       return act(WJA_SCAN_STOP, in.inputBusy ? "input" : "network busy");
     }
     switch (state_) {
@@ -294,6 +338,22 @@ class WifiJoin {
   uint8_t currentRole() const { return state_ == ST_CONNECTED ? curRole_ : static_cast<uint8_t>(WIFI_ROLE_NONE); }
   bool chipRestartUsed() const { return chipRestartUsed_; }
   bool scanning() const { return scan_ != SC_NONE; }
+  // Between networks by its own choice (a move, the way back, a try away from the backup): a
+  // press waits for it instead of being skipped (hue_worker.h). Bounded by the attempt timeouts.
+  bool moving() const { return state_ == ST_ATTEMPT && purpose_ != P_CYCLE; }
+  // The smoothed signal in whole dBm; 0 without one.
+  int8_t signal() const { return avgSet_ ? avg() : static_cast<int8_t>(0); }
+  uint32_t roamGap() const { return roamGapMs_; }
+  uint32_t urgentGap() const { return urgentGapMs_ ? urgentGapMs_ : kWifiUrgentGapMs; }
+  uint32_t moveHold() const { return moved_ ? moveHoldMs_ : 0; }
+  uint8_t apJoinFails(const char *id, const uint8_t *bssid) const {
+    const int k = apFind(id, bssid);
+    return k >= 0 ? apFail_[k].joinFails : 0;
+  }
+  uint8_t apRoamFails(const char *id, const uint8_t *bssid) const {
+    const int k = apFind(id, bssid);
+    return k >= 0 ? apFail_[k].roamFails : 0;
+  }
   uint32_t backoffDelay(const uint8_t *ssid, uint8_t len) const {
     const int b = findBackoff(ssid, len);
     return b >= 0 ? backoff_[b].delay : 0;
@@ -312,7 +372,19 @@ class WifiJoin {
     uint8_t bssid[6];
     uint8_t channel;
     int8_t rssi;
+    bool second;  // already another access point after a refusal in this pass
     const char *why;
+  };
+  // One access point of one credential. joinFails ranks it for joins and is short (every refusal,
+  // a failed move included); roamFails keeps it out of moves (failed moves only).
+  struct ApFail {
+    bool used;
+    char id[9];
+    uint8_t bssid[6];
+    uint8_t joinFails;
+    uint8_t roamFails;
+    uint32_t at;      // last failure of either kind
+    uint32_t roamAt;  // last failed move: its window runs from here
   };
   struct Backoff {
     uint8_t ssidLen;
@@ -360,6 +432,30 @@ class WifiJoin {
   bool afterJoinPending_;
   WifiAct pending_;
   uint32_t gen_;  // generation of cands_ (setCandidates)
+  ApFail apFail_[kWifiApFailMax];
+  // The signal on the access point the switch is on: smoothed, in 1/16 dB.
+  bool avgSet_;
+  int16_t avgQ_;
+  uint32_t avgAt_;
+  uint8_t avgBssid_[6];
+  uint32_t connectedAt_;
+  uint32_t roamGapMs_;
+  uint8_t confirmLooks_;  // scans in a row that showed a better access point; 0: none pending
+  uint32_t confirmAt_;
+  uint8_t confirmBssid_[6];
+  bool moved_;  // a move within kWifiMoveCalmMs
+  uint32_t lastMoveAt_;
+  uint32_t moveHoldMs_;
+  bool answeredSinceMove_;
+  char backId_[9];  // where a failed move goes back to
+  uint8_t backBssid_[6];
+  uint8_t backChannel_;
+  bool urgentPending_;  // a press got no answer: a scan is due
+  uint32_t urgentAt_;
+  bool urgentScan_;     // the running scan (or its result) is for that press
+  bool urgentRecent_;   // lastUrgentAt_ is within kWifiUrgentGapMaxMs
+  uint32_t lastUrgentAt_;
+  uint32_t urgentGapMs_;  // 0: no finished one since the Bridge last answered
 
   static void copyId(char *dst, const char *src) {
     size_t n = strlen(src);
@@ -395,20 +491,200 @@ class WifiJoin {
 
   // A connected scan was stopped or its results dropped: due again at once, once quiet.
   void rewindScans(uint32_t now) {
-    lastRoamScanAt_ = now - kWifiRoamScanMs;
+    lastRoamScanAt_ = now - roamDueMs();
     lastBackupScanAt_ = now - kWifiBackupScanMs;
   }
 
-  // Strongest AP seen for a candidate's SSID.
+  uint32_t roamDueMs() const { return confirmLooks_ ? kWifiRoamConfirmMs : roamGapMs_; }
+
+  void widenRoamGap() {
+    roamGapMs_ = roamGapMs_ * 2 > kWifiRoamScanMaxMs ? kWifiRoamScanMaxMs : roamGapMs_ * 2;
+  }
+
+  // The access point to join for a candidate's SSID: the fewest failures, the strongest of those.
   int bestAp(const WifiJoinCand &c) const {
     int best = -1;
+    uint8_t bestFails = 0;
     for (uint8_t i = 0; i < nAps_; i++) {
-      if (aps_[i].ssidLen == c.ssidLen && memcmp(aps_[i].ssid, c.ssid, c.ssidLen) == 0 &&
-          (best < 0 || aps_[i].rssi > aps_[best].rssi)) {
+      if (aps_[i].ssidLen != c.ssidLen || memcmp(aps_[i].ssid, c.ssid, c.ssidLen) != 0) {
+        continue;
+      }
+      const uint8_t fails = apJoinFails(c.id, aps_[i].bssid);
+      if (best < 0 || fails < bestFails || (fails == bestFails && aps_[i].rssi > aps_[best].rssi)) {
         best = i;
+        bestFails = fails;
       }
     }
     return best;
+  }
+
+  // --- access points that failed ---
+
+  int apFind(const char *id, const uint8_t *bssid) const {
+    for (uint8_t i = 0; i < kWifiApFailMax; i++) {
+      if (apFail_[i].used && strcmp(apFail_[i].id, id) == 0 && memcmp(apFail_[i].bssid, bssid, 6) == 0) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  // The record for (id, bssid), made if missing: a free slot, else the one with the oldest failure.
+  ApFail &apGet(const char *id, const uint8_t *bssid, uint32_t now) {
+    int k = apFind(id, bssid);
+    if (k < 0) {
+      k = 0;
+      for (uint8_t i = 0; i < kWifiApFailMax; i++) {
+        if (!apFail_[i].used) {
+          k = i;
+          break;
+        }
+        if (now - apFail_[i].at > now - apFail_[k].at) {
+          k = i;
+        }
+      }
+      memset(&apFail_[k], 0, sizeof(apFail_[k]));
+      apFail_[k].used = true;
+      copyId(apFail_[k].id, id);
+      memcpy(apFail_[k].bssid, bssid, 6);
+    }
+    apFail_[k].at = now;
+    return apFail_[k];
+  }
+
+  void apJoinFailed(const char *id, const uint8_t *bssid, uint32_t now) {
+    ApFail &f = apGet(id, bssid, now);
+    f.joinFails += f.joinFails < 255 ? 1 : 0;
+  }
+
+  // Also a failed join: an outage right after it does not start with the one that just refused.
+  void apRoamFailed(const char *id, const uint8_t *bssid, uint32_t now) {
+    apJoinFailed(id, bssid, now);
+    ApFail &f = apGet(id, bssid, now);
+    f.roamAt = now;
+    f.roamFails += f.roamFails < 255 ? 1 : 0;
+  }
+
+  void apClear(const char *id, const uint8_t *bssid) {
+    const int k = apFind(id, bssid);
+    if (k >= 0) {
+      apFail_[k].used = false;
+    }
+  }
+
+  static uint32_t roamWindowMs(uint8_t fails) {
+    uint32_t w = kWifiRoamWindowMs;
+    for (uint8_t i = 1; i < fails && w < kWifiRoamWindowMaxMs; i++) {
+      w *= 2;
+    }
+    return w > kWifiRoamWindowMaxMs ? kWifiRoamWindowMaxMs : w;
+  }
+
+  // expire() clears roamFails long before roamAt gets near the clock's wrap.
+  bool apInRoamWindow(const char *id, const uint8_t *bssid, uint32_t now) const {
+    const int k = apFind(id, bssid);
+    return k >= 0 && apFail_[k].roamFails && now - apFail_[k].roamAt < roamWindowMs(apFail_[k].roamFails);
+  }
+
+  // Forgets what is too old to matter, every step, so no clock difference gets near its wrap.
+  void expire(uint32_t now) {
+    for (uint8_t i = 0; i < kWifiApFailMax; i++) {
+      ApFail &f = apFail_[i];
+      if (f.joinFails && now - f.at >= kWifiJoinFailKeepMs) {
+        f.joinFails = 0;
+      }
+      if (f.roamFails && now - f.roamAt >= kWifiApFailForgetMs) {
+        f.roamFails = 0;
+      }
+      f.used = f.joinFails || f.roamFails;
+    }
+    if (moved_ && now - lastMoveAt_ >= kWifiMoveCalmMs) {
+      moved_ = false;
+    }
+    if (confirmLooks_ && now - confirmAt_ >= kWifiRoamConfirmKeepMs) {
+      confirmLooks_ = 0;
+    }
+    if (urgentRecent_ && now - lastUrgentAt_ >= kWifiUrgentGapMaxMs) {
+      urgentRecent_ = false;
+    }
+    if (urgentPending_ && now - urgentAt_ >= kWifiUrgentKeepMs) {
+      urgentPending_ = false;
+    }
+  }
+
+  // --- the signal, and presses without an answer ---
+
+  int8_t avg() const { return static_cast<int8_t>((avgQ_ - 8) / 16); }  // rounded (always negative)
+
+  void noteSignal(const WifiJoinIn &in) {
+    if (in.rssi >= 0) {
+      return;  // no reading
+    }
+    if (avgSet_ && memcmp(avgBssid_, in.bssid, 6) != 0) {
+      // The driver changed access point on its own: a new signal, looked at from the start.
+      avgSet_ = false;
+      confirmLooks_ = 0;
+      roamGapMs_ = kWifiRoamScanMs;
+      lastRoamScanAt_ = in.now;
+    }
+    if (!avgSet_) {
+      avgSet_ = true;
+      avgQ_ = static_cast<int16_t>(in.rssi * 16);
+      memcpy(avgBssid_, in.bssid, 6);
+      avgAt_ = in.now;
+      return;
+    }
+    if (in.now - avgAt_ < kWifiRssiSampleMs) {
+      return;
+    }
+    avgAt_ = in.now;
+    avgQ_ = static_cast<int16_t>(avgQ_ + (in.rssi * 16 - avgQ_) / 8);
+  }
+
+  void noteHue(const WifiJoinIn &in) {
+    if (in.hueAnswered) {
+      urgentPending_ = false;
+      urgentGapMs_ = 0;
+      answeredSinceMove_ = true;
+    }
+    if (in.hueNoAnswer && state_ == ST_CONNECTED && isHome(curRole_)) {
+      urgentPending_ = true;
+      urgentAt_ = in.now;
+    }
+    if (otaHold(in)) {
+      urgentPending_ = false;
+    }
+  }
+
+  // An installed update waits for its confirmation, for kWifiOtaHoldMs after a join at most.
+  bool otaHold(const WifiJoinIn &in) const { return in.otaPending && in.now - connectedAt_ < kWifiOtaHoldMs; }
+
+  bool poor() const { return avgSet_ && avg() < kWifiPoorRssi; }
+
+  // An urgent scan may start: the signal is poor and its gap is over.
+  bool urgentDue(const WifiJoinIn &in) const {
+    return urgentPending_ && poor() && (!urgentRecent_ || in.now - lastUrgentAt_ >= urgentGap());
+  }
+
+  // An urgent scan was cut by input or the switch's own requests: it does not count for the
+  // back-off, and may come again kWifiUrgentGapMs from now.
+  void urgentCut(uint32_t now) {
+    urgentScan_ = false;
+    urgentPending_ = true;
+    lastUrgentAt_ = now - (urgentGap() - kWifiUrgentGapMs);
+  }
+
+  bool moveHeld(uint32_t now) const { return moved_ && now - lastMoveAt_ < moveHoldMs_; }
+
+  void noteMoved(uint32_t now) {
+    if (moved_) {
+      moveHoldMs_ = moveHoldMs_ * 2 > kWifiMoveHoldMaxMs ? kWifiMoveHoldMaxMs : moveHoldMs_ * 2;
+    } else {
+      moveHoldMs_ = kWifiMoveHoldMs;
+    }
+    moved_ = true;
+    lastMoveAt_ = now;
+    answeredSinceMove_ = false;
   }
 
   bool hasHomeCand() const {
@@ -558,6 +834,16 @@ class WifiJoin {
     chipRestartUsed_ = false;
     lastRoamScanAt_ = now;
     lastBackupScanAt_ = now;
+    connectedAt_ = now;
+    if (purpose_ == P_ROAM) {
+      noteMoved(now);
+    }
+    if (purpose_ != P_ROAM_BACK) {
+      roamGapMs_ = kWifiRoamScanMs;
+    }
+    confirmLooks_ = 0;
+    urgentPending_ = false;
+    urgentScan_ = false;
     purpose_ = P_CYCLE;
     backupId_[0] = 0;
     if (isHome(curRole_)) {
@@ -580,6 +866,10 @@ class WifiJoin {
 
   // The network went away (or this machine left it).
   void lost(uint32_t now) {
+    avgSet_ = false;
+    confirmLooks_ = 0;
+    urgentPending_ = false;
+    urgentScan_ = false;
     noNetSince_ = now;
     driverRestarts_ = 0;
     if (!homeDown_) {
@@ -625,7 +915,7 @@ class WifiJoin {
 
   WifiAct stepAttempt(const WifiJoinIn &in) {
     const uint32_t now = in.now;
-    const OrderEntry &e = order_[pos_ > 0 ? pos_ - 1 : 0];
+    OrderEntry &e = order_[pos_ > 0 ? pos_ - 1 : 0];
     if (in.connected) {
       const int i = find(e.id);
       copyId(curId_, e.id);
@@ -636,27 +926,66 @@ class WifiJoin {
       copyId(a.id, curId_);
       a.role = curRole_;
       a.rssi = in.rssi;
+      a.haveAp = true;
+      memcpy(a.bssid, in.bssid, 6);
+      apClear(curId_, in.bssid);
       pending_ = afterJoinErase();
       afterJoinPending_ = false;  // decided just now, on the current candidates
       return a;
     }
-    if (!in.joinFailed && now - attemptAt_ < kWifiJoinAttemptMs) {
+    if (!in.joinFailed && now - attemptAt_ < (purpose_ == P_ROAM ? kWifiMoveAttemptMs : kWifiJoinAttemptMs)) {
       return act(WJA_NONE, "");
     }
     // This attempt failed.
     WifiAct f = act(WJA_JOIN_FAILED, in.joinFailed ? "driver gave up" : "timeout");
     copyId(f.id, e.id);
+    f.haveAp = e.haveAp;
+    memcpy(f.bssid, e.bssid, 6);
     const int i = find(e.id);
     f.role = i >= 0 ? cands_[i].role : static_cast<uint8_t>(WIFI_ROLE_NONE);
     if (purpose_ == P_LEAVE_BACKUP && i >= 0 && isHome(cands_[i].role)) {
       bumpBackoff(cands_[i].ssid, cands_[i].ssidLen, now);
     }
     if (purpose_ == P_ROAM) {
-      // The move failed: start over (the old network is in the pass).
+      // The move failed: not a target for a while, and straight back to the access point it left.
+      if (i >= 0) {
+        apRoamFailed(e.id, e.bssid, now);
+      }
+      const int b = find(backId_);
+      if (b >= 0) {
+        purpose_ = P_ROAM_BACK;
+        nOrder_ = 0;
+        push(cands_[b], -1, "back after a failed move");
+        order_[0].haveAp = true;
+        memcpy(order_[0].bssid, backBssid_, 6);
+        order_[0].channel = backChannel_;
+        order_[0].rssi = signal();
+        pos_ = 1;
+        pending_ = joinAct(order_[0], cands_[b], now);
+        return f;
+      }
+    }
+    if (purpose_ == P_ROAM || purpose_ == P_ROAM_BACK) {
+      // No way back: a normal outage pass.
       purpose_ = P_CYCLE;
       lost(now);
       state_ = ST_START;
       return f;
+    }
+    if (e.haveAp && i >= 0) {
+      apJoinFailed(e.id, e.bssid, now);
+      // Refused: another access point of the same network next, once per pass, if the scan saw one
+      // that failed less. Later passes go on from there.
+      const int k = e.second ? -1 : bestAp(cands_[i]);
+      if (k >= 0 && apJoinFails(e.id, aps_[k].bssid) < apJoinFails(e.id, e.bssid)) {
+        e.second = true;
+        e.why = "another access point after a refusal";
+        memcpy(e.bssid, aps_[k].bssid, 6);
+        e.channel = aps_[k].channel;
+        e.rssi = aps_[k].rssi;
+        pending_ = joinAct(e, cands_[i], now);
+        return f;
+      }
     }
     if (purpose_ == P_LEAVE_BACKUP && backupId_[0] == 0) {
       // That was the way back to the backup and it failed too: a normal outage pass.
@@ -679,19 +1008,30 @@ class WifiJoin {
     }
     if (scan_ != SC_NONE && now - scanStartedAt_ >= kWifiScanTimeoutMs) {
       scan_ = SC_NONE;
+      urgentScan_ = false;
       return act(WJA_SCAN_STOP, "scan timeout");
     }
     // Results of a scan started while connected. Never acted on while the switch's own TLS
     // traffic may be open: dropped, and the scan is due again once quiet.
     if (scanResultReady_) {
       scanResultReady_ = false;
+      const bool urgent = urgentScan_;
+      urgentScan_ = false;
+      if (urgent && (in.netBusy || in.inputBusy)) {
+        urgentCut(now);
+        return act(WJA_NONE, "");
+      }
       if (in.netBusy) {
         rewindScans(now);
         return act(WJA_NONE, "");
       }
-      if (scanResultOk_ && idle(now, in.inputBusy)) {
+      if (urgent) {
+        const uint32_t next = urgentGapMs_ * 2;
+        urgentGapMs_ = next == 0 ? kWifiUrgentGapMs : next > kWifiUrgentGapMaxMs ? kWifiUrgentGapMaxMs : next;
+      }
+      if (scanResultOk_ && (urgent || idle(now, in.inputBusy))) {
         if (scanResultKind_ == SC_ROAM) {
-          return roamDecision(in);
+          return roamDecision(in, urgent);
         }
         if (scanResultKind_ == SC_BACKUP) {
           return leaveBackupDecision(in);
@@ -705,8 +1045,21 @@ class WifiJoin {
     if (in.netBusy) {
       return act(WJA_NONE, "");  // no scan starts while a TLS request may be open
     }
+    if (otaHold(in)) {
+      return act(WJA_NONE, "");  // the update is not confirmed yet
+    }
     if (isHome(curRole_)) {
-      if (in.rssi < kWifiPoorRssi && now - lastRoamScanAt_ >= kWifiRoamScanMs && idle(now, in.inputBusy)) {
+      if (!in.inputBusy && urgentDue(in)) {
+        urgentPending_ = false;
+        urgentScan_ = true;
+        urgentRecent_ = true;
+        lastUrgentAt_ = now;
+        scan_ = SC_ROAM;
+        scanStartedAt_ = now;
+        return act(WJA_SCAN, "a press got no answer");
+      }
+      if (poor() && !moveHeld(now) && now - lastRoamScanAt_ >= roamDueMs() &&
+          idle(now, in.inputBusy)) {
         lastRoamScanAt_ = now;
         scan_ = SC_ROAM;
         scanStartedAt_ = now;
@@ -723,7 +1076,14 @@ class WifiJoin {
     return act(WJA_NONE, "");
   }
 
-  WifiAct roamDecision(const WifiJoinIn &in) {
+  // The scan's best move, if any. urgent: the scan was for a press without an answer; it neither
+  // waits for more scans nor counts in the schedule of the normal ones.
+  WifiAct roamDecision(const WifiJoinIn &in, bool urgent) {
+    const uint32_t now = in.now;
+    if (!poor() || (moveHeld(now) && !(urgent && answeredSinceMove_))) {
+      return act(WJA_NONE, "");
+    }
+    const int cur = avg();
     int pick = -1;
     int pickAp = -1;
     for (uint8_t i = 0; i < nc_; i++) {
@@ -733,28 +1093,53 @@ class WifiJoin {
       for (uint8_t k = 0; k < nAps_; k++) {
         const WifiScanAp &ap = aps_[k];
         if (ap.ssidLen != cands_[i].ssidLen || memcmp(ap.ssid, cands_[i].ssid, ap.ssidLen) != 0 ||
-            memcmp(ap.bssid, in.bssid, 6) == 0 || ap.rssi < in.rssi + kWifiRoamMarginDb) {
+            memcmp(ap.bssid, in.bssid, 6) == 0 || ap.rssi < cur + kWifiRoamMarginDb ||
+            apInRoamWindow(cands_[i].id, ap.bssid, now)) {
           continue;
         }
+        // The next looks are about the access point the first one saw.
+        if (!urgent && confirmLooks_ && memcmp(ap.bssid, confirmBssid_, 6) != 0) {
+          continue;
+        }
+        const int key = tieKey(cands_[i]);
+        const int pickKey = pick < 0 ? 0 : tieKey(cands_[pick]);
         if (pick < 0 || ap.rssi > aps_[pickAp].rssi + kWifiTieDb ||
-            (ap.rssi >= aps_[pickAp].rssi - kWifiTieDb && tieKey(cands_[i]) < tieKey(cands_[pick]))) {
+            (ap.rssi >= aps_[pickAp].rssi - kWifiTieDb && key < pickKey) ||
+            (key == pickKey && ap.rssi > aps_[pickAp].rssi)) {
           pick = i;
           pickAp = k;
         }
       }
     }
     if (pick < 0) {
+      if (!urgent && !confirmLooks_) {
+        widenRoamGap();  // a look that found nothing; one that only failed to confirm keeps the gap
+      }
+      confirmLooks_ = urgent ? confirmLooks_ : 0;
       return act(WJA_NONE, "");
+    }
+    const bool strong = aps_[pickAp].rssi >= cur + kWifiRoamStrongDb;
+    if (!urgent) {
+      confirmLooks_++;
+      confirmAt_ = now;
+      memcpy(confirmBssid_, aps_[pickAp].bssid, 6);
+      if (confirmLooks_ < (strong ? kWifiRoamLooksStrong : kWifiRoamLooks)) {
+        return act(WJA_NONE, "");
+      }
     }
     nOrder_ = 0;
     pos_ = 0;
-    push(cands_[pick], pickAp, "stronger by 10 dB");
+    push(cands_[pick], pickAp,
+         urgent ? "stronger, a press got no answer" : strong ? "stronger by 10 dB" : "stronger by 6 dB");
+    copyId(backId_, curId_);
+    memcpy(backBssid_, in.bssid, 6);
+    backChannel_ = in.channel;
     purpose_ = P_ROAM;
     homeDown_ = true;  // a move: the backup clock starts if it fails
-    homeDownSince_ = in.now;
-    leaving(in.now);
+    homeDownSince_ = now;
+    leaving(now);
     pos_ = 1;
-    return joinAct(order_[0], cands_[pick], in.now);
+    return joinAct(order_[0], cands_[pick], now);
   }
 
   WifiAct leaveBackupDecision(const WifiJoinIn &in) {

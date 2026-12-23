@@ -17,7 +17,9 @@
 #include <openssl/kdf.h>
 
 #include <algorithm>
+#include <functional>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -1103,6 +1105,12 @@ struct JoinSim {
   bool otaPending = false;
   bool usbBusy = false;
   bool netBusy = false;
+  bool hueNoAnswer = false;  // one step
+  bool hueAnswered = false;  // one step
+  std::set<uint8_t> refuse;  // access points (last byte) that refuse every join
+  bool hang = false;         // a refused join times out instead of failing at once
+  std::function<int(uint8_t)> level;  // the signal of an access point now, for the link and scans
+  std::vector<int> joinAps;  // last byte of each JOIN's access point, -1 for none
   uint32_t gen = 0;  // the candidates' list generation (setCandidates)
   bool joinFailed = false;
   bool holdScan = false;          // keep a scan running until finishScan()
@@ -1122,6 +1130,9 @@ struct JoinSim {
   }
   void finishScan() {
     scanRunning = false;
+    if (level) {
+      for (WifiScanAp &a : aps) a.rssi = static_cast<int8_t>(level(a.bssid[5]));
+    }
     j.onScanDone(aps.data(), static_cast<uint8_t>(aps.size()), true, now);
   }
   WifiAct tick(uint32_t dt = 100) {
@@ -1130,6 +1141,12 @@ struct JoinSim {
     memset(&in, 0, sizeof(in));
     in.now = now;
     in.connected = connected;
+    if (level && connected) {
+      rssi = static_cast<int8_t>(level(bssid[5]));
+    }
+    in.hueNoAnswer = hueNoAnswer;
+    in.hueAnswered = hueAnswered;
+    hueNoAnswer = hueAnswered = false;
     in.rssi = rssi;
     memcpy(in.bssid, bssid, 6);
     in.inputBusy = inputBusy;
@@ -1154,15 +1171,16 @@ struct JoinSim {
         break;
       case WJA_JOIN: {
         joins.push_back(a.id);
+        joinAps.push_back(a.haveAp ? a.bssid[5] : -1);
         connected = false;
         on.clear();
-        if (works.count(a.id)) {
+        if (works.count(a.id) && !(a.haveAp && refuse.count(a.bssid[5]))) {
           connected = true;
           on = a.id;
           rssi = a.haveAp ? a.rssi : -60;
           memcpy(bssid, a.bssid, 6);
         } else {
-          joinFailed = true;
+          joinFailed = !hang;
         }
         break;
       }
@@ -1378,16 +1396,16 @@ static void testJoinRoam() {
   s.start();
   CHECK(s.runUntil([&] { return s.on == "p"; }, 10000));
   const int scans = s.count(WJA_SCAN);
-  // Poor signal: a scan every 15 minutes, not before.
-  s.aps = {ap("Casa", -80, 1), ap("Piso", -72, 2)};  // only 8 dB better: stay
+  // Poor signal: the first scan after 3 minutes, not before.
+  s.aps = {ap("Casa", -80, 1), ap("Piso", -75, 2)};  // only 5 dB better: stay
   s.runUntil([&] { return false; }, kWifiRoamScanMs - 2000, 1000);
   CHECK(s.count(WJA_SCAN) == scans);
   CHECK(s.runUntil([&] { return s.count(WJA_SCAN) > scans; }, 5000, 1000));
   s.tick(1000);
   CHECK(s.on == "p");
-  // 10 dB stronger: move.
+  // 10 dB stronger: move, once a second scan a minute later agrees.
   s.aps = {ap("Casa", -80, 1), ap("Piso", -70, 2)};
-  CHECK(s.runUntil([&] { return s.on == "s"; }, kWifiRoamScanMs + 5000, 1000));
+  CHECK(s.runUntil([&] { return s.on == "s"; }, 2 * kWifiRoamScanMs + kWifiRoamConfirmMs + 5000, 1000));
   // A good signal: no scans at all.
   JoinSim g;
   g.cands = s.cands;
@@ -1691,6 +1709,583 @@ static void testJoinEraseRearm() {
   CHECK(ue && ue->role == WIFI_ROLE_PRIMARY);
 }
 
+// --- access points: smoothed signal, schedule, margins, refusals, presses without an answer ---
+
+// One network with two access points, on number 1.
+static void meshOn1(JoinSim &s, int first, int second) {
+  s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh")};
+  s.aps = {ap("Mesh", static_cast<int8_t>(first), 1)};
+  s.works = {"p"};
+  s.start();
+  CHECK(s.runUntil([&] { return s.j.state() == WifiJoin::ST_CONNECTED; }, 10000));
+  s.aps.push_back(ap("Mesh", static_cast<int8_t>(second), 2));
+}
+
+static std::vector<uint32_t> scanTimes(JoinSim &s, uint32_t ms) {
+  std::vector<uint32_t> at;
+  int n = s.count(WJA_SCAN);
+  const uint32_t t0 = s.now;
+  s.runUntil([&] {
+    if (s.count(WJA_SCAN) > n) {
+      n = s.count(WJA_SCAN);
+      at.push_back((s.now - t0) / 1000);
+    }
+    return false;
+  }, ms, 1000);
+  return at;
+}
+
+static bool near(uint32_t a, uint32_t b) { return a + 3 >= b && a <= b + 3; }
+
+static void testApSchedule() {
+  // -72 dBm (not looked at before 0.11.0): 3, 6, 12, 15, 15 minutes apart, and no move for 5 dB.
+  JoinSim s;
+  meshOn1(s, -72, -67);
+  const std::vector<uint32_t> at = scanTimes(s, 55u * 60000u);
+  CHECK(at.size() == 5);
+  if (at.size() == 5) {
+    CHECK(near(at[0], 180) && near(at[1], 540) && near(at[2], 1260) && near(at[3], 2160) && near(at[4], 3060));
+  }
+  CHECK(s.bssid[5] == 1 && s.joins.size() == 1);
+  // -70 itself is not below -70.
+  JoinSim g;
+  meshOn1(g, -70, -40);
+  CHECK(scanTimes(g, 40u * 60000u).empty());
+  // 10 dB: moves after two looks a minute apart, to that access point, and the schedule starts again.
+  JoinSim m;
+  meshOn1(m, -72, -62);
+  CHECK(!m.runUntil([&] { return m.bssid[5] == 2; }, kWifiRoamScanMs + kWifiRoamConfirmMs - 5000, 1000));
+  CHECK(m.count(WJA_SCAN) == 2);
+  CHECK(m.runUntil([&] { return m.bssid[5] == 2; }, 10000, 1000));
+  m.tick(100);
+  CHECK(m.j.state() == WifiJoin::ST_CONNECTED && m.j.roamGap() == kWifiRoamScanMs);
+  const WifiAct *joined = lastOf(m, WJA_JOINED);
+  CHECK(joined && joined->haveAp && joined->bssid[5] == 2);
+  // A scan that input stops does not count: it runs again once idle, and the gap stays.
+  JoinSim i;
+  meshOn1(i, -72, -65);
+  i.holdScan = true;
+  CHECK(i.runUntil([&] { return i.scanRunning; }, kWifiRoamScanMs + 5000, 1000));
+  i.inputBusy = true;
+  CHECK(i.tick(100).kind == WJA_SCAN_STOP);
+  i.inputBusy = false;
+  CHECK(!i.runUntil([&] { return i.scanRunning; }, kWifiIdleBeforeScanMs - 2000, 1000));
+  CHECK(i.runUntil([&] { return i.scanRunning; }, 5000, 1000));
+  CHECK(i.j.roamGap() == kWifiRoamScanMs);
+}
+
+static void testApMargin() {
+  // 6 dB is enough from -71 down, seen in three scans a minute apart.
+  JoinSim s;
+  meshOn1(s, -71, -65);
+  CHECK(s.runUntil([&] { return s.count(WJA_SCAN) == 2; }, kWifiRoamScanMs + 5000, 1000));
+  s.tick(1000);
+  CHECK(!s.runUntil([&] { return s.bssid[5] == 2; }, kWifiRoamConfirmMs + 5000, 1000));
+  CHECK(s.count(WJA_SCAN) == 3);
+  CHECK(s.runUntil([&] { return s.bssid[5] == 2; }, kWifiRoamConfirmMs, 1000));
+  // 5 dB is not enough.
+  JoinSim f;
+  meshOn1(f, -78, -73);
+  f.runUntil([&] { return false; }, 2u * 3600u * 1000u, 1000);
+  CHECK(f.joins.size() == 1);
+  // Seen once and not again: no move, and the next look is not later than before.
+  JoinSim o;
+  meshOn1(o, -78, -72);
+  CHECK(o.runUntil([&] { return o.count(WJA_SCAN) == 2; }, kWifiRoamScanMs + 5000, 1000));
+  o.aps[1].rssi = -76;
+  o.runUntil([&] { return false; }, kWifiRoamConfirmMs + 5000, 1000);
+  CHECK(o.count(WJA_SCAN) == 3 && o.joins.size() == 1);
+  CHECK(o.j.roamGap() == kWifiRoamScanMs);
+  // The next look is about the same access point: another one at 6 dB does not confirm it.
+  o.aps[1].rssi = -72;
+  CHECK(o.runUntil([&] { return o.count(WJA_SCAN) == 4; }, kWifiRoamScanMs + 5000, 1000));
+  o.aps[1] = ap("Mesh", -72, 3);
+  o.runUntil([&] { return false; }, kWifiRoamConfirmMs + 5000, 1000);
+  CHECK(o.count(WJA_SCAN) == 5 && o.joins.size() == 1);
+  // A look that finds no candidate at all does widen it.
+  o.aps[1].rssi = -76;
+  CHECK(o.runUntil([&] { return o.count(WJA_SCAN) == 6; }, kWifiRoamScanMs + 5000, 1000));
+  o.tick(1000);
+  CHECK(o.j.roamGap() == 2 * kWifiRoamScanMs);
+  // The signal got usable (-70) between looks: no move, whatever the scan says.
+  JoinSim n;
+  meshOn1(n, -72, -45);
+  n.holdScan = true;
+  CHECK(n.runUntil([&] { return n.scanRunning; }, kWifiRoamScanMs + 5000, 1000));
+  n.finishScan();
+  CHECK(n.runUntil([&] { return n.scanRunning; }, kWifiRoamConfirmMs + 5000, 1000));
+  n.rssi = -60;
+  n.runUntil([&] { return false; }, 5000, 1000);
+  n.finishScan();
+  n.tick(1000);
+  CHECK(n.joins.size() == 1);
+  // The smoothed signal decides: one bad second (-85) in a -72 link moves nothing.
+  JoinSim b;
+  meshOn1(b, -72, -66);
+  b.runUntil([&] { return false; }, kWifiRoamScanMs - 3000, 1000);
+  b.rssi = -85;
+  b.runUntil([&] { return b.count(WJA_SCAN) == 2; }, 1000, 1000);
+  b.tick(1000);
+  b.rssi = -72;
+  b.runUntil([&] { return false; }, kWifiRoamConfirmMs + 60000, 1000);
+  CHECK(b.joins.size() == 1);
+  CHECK(b.j.signal() <= -71 && b.j.signal() >= -73);
+}
+
+struct NoisyDays {
+  int moves = 0;      // voluntary moves in all days
+  int maxPerDay = 0;
+  double better = 0;  // share of the time on the better access point, 0 to 1
+};
+
+// `days` separate days on access point 1 at `mean`, with 2 `diff` dB stronger, and normal noise
+// of `sigma` dB on every reading (link and scans).
+static NoisyDays noisyDays(double mean, double diff, double sigma, int days) {
+  NoisyDays r;
+  uint32_t on2 = 0;
+  for (int day = 1; day <= days; day++) {
+    std::mt19937 rng(static_cast<unsigned>(day));
+    std::normal_distribution<double> noise(0, sigma);
+    JoinSim s;
+    s.level = [&](uint8_t b) { return static_cast<int>(mean + (b == 2 ? diff : 0) + noise(rng) - 0.5); };
+    meshOn1(s, static_cast<int>(mean), static_cast<int>(mean));
+    s.runUntil([&] {
+      on2 += s.bssid[5] == 2;
+      return false;
+    }, 24u * 3600u * 1000u, 1000);
+    const int m = static_cast<int>(s.joins.size()) - 1;
+    r.moves += m;
+    r.maxPerDay = m > r.maxPerDay ? m : r.maxPerDay;
+  }
+  r.better = on2 / (days * 86400.0);
+  return r;
+}
+
+static void testApNoBackAndForth() {
+  // Moves a day (and the most in one day), and time on the better access point.
+  const int days = 5;
+  for (const int mean : {-72, -78}) {
+    for (const int diff : {0, 3, 6, 8, 10}) {
+      printf("  %d dBm, other +%2d dB:", mean, diff);
+      for (const int sigma : {3, 4, 5, 6}) {
+        const NoisyDays r = noisyDays(mean, diff, sigma, days);
+        printf("  noise %d: %.2f (%d) %3.0f%%", sigma, r.moves / static_cast<double>(days), r.maxPerDay, r.better * 100);
+        CHECK(r.maxPerDay <= (sigma <= 4 ? 2 : 6));     // no back-and-forth, whatever the difference
+        CHECK(diff < 6 || (r.better > 0.85 && r.moves <= 2 * days));  // and the better one is found
+      }
+      printf("\n");
+    }
+  }
+  // What noise does not explain: each access point always looks 12 dB better from the other one.
+  // The stay after a move bounds it: 15, 30, 60, then 120 minutes.
+  JoinSim s;
+  uint8_t cur = 1;
+  s.level = [&](uint8_t b) { return b == cur ? -78 : -66; };
+  meshOn1(s, -78, -66);
+  std::vector<uint32_t> at;
+  size_t seen = s.joins.size();
+  s.runUntil([&] {
+    if (s.joins.size() > seen) {
+      seen = s.joins.size();
+      cur = s.bssid[5];
+      at.push_back(s.now / 60000);
+    }
+    return false;
+  }, 24u * 3600u * 1000u, 1000);
+  CHECK(at.size() >= 5 && at.size() <= 15);
+  if (at.size() >= 5) {
+    CHECK(at[1] - at[0] >= 15 && at[2] - at[1] >= 30 && at[3] - at[2] >= 60 && at[4] - at[3] >= 120);
+  }
+  // Six quiet hours: the stay starts again at 15 minutes.
+  s.level = [](uint8_t) { return -60; };
+  s.runUntil([&] { return false; }, kWifiMoveCalmMs + 5000, 1000);
+  CHECK(s.j.moveHold() == 0);
+}
+
+static void testApRefusedJoin() {
+  // The strongest refuses: the next try is another access point of the same network, at once.
+  JoinSim s;
+  s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh"), cand("s", WIFI_ROLE_SECONDARY, false, "Piso")};
+  s.aps = {ap("Mesh", -50, 1), ap("Mesh", -70, 2), ap("Mesh", -72, 3), ap("Piso", -85, 9)};
+  s.works = {"p"};
+  s.refuse = {1};
+  s.start();
+  CHECK(s.runUntil([&] { return s.j.state() == WifiJoin::ST_CONNECTED; }, 10000));
+  CHECK((s.joinAps == std::vector<int>{1, 2}));
+  CHECK(s.count(WJA_SCAN) == 1);
+  uint8_t b1[6] = {0, 0, 0, 0, 0, 1};
+  CHECK(s.j.apJoinFails("p", b1) == 1);
+  const WifiAct *f = lastOf(s, WJA_JOIN_FAILED);
+  CHECK(f && f->haveAp && f->bssid[5] == 1);
+  // It is remembered for some minutes: after a drop the switch starts with the one that worked…
+  s.connected = false;
+  s.joinAps.clear();
+  CHECK(s.runUntil([&] { return s.connected; }, 10000));
+  CHECK((s.joinAps == std::vector<int>{2}));
+  // …and after that with the strongest again.
+  s.runUntil([&] { return false; }, kWifiJoinFailKeepMs, 1000);
+  CHECK(s.j.apJoinFails("p", b1) == 0);
+  s.refuse = {};
+  s.connected = false;
+  s.joinAps.clear();
+  CHECK(s.runUntil([&] { return s.connected; }, 10000));
+  CHECK((s.joinAps == std::vector<int>{1}));
+  // All refuse: two per pass and credential, the other networks still get their turn, and every
+  // access point is reached.
+  JoinSim a;
+  a.cands = s.cands;
+  a.aps = s.aps;
+  a.start();
+  a.runUntil([&] { return a.joins.size() >= 6; }, 60000);
+  CHECK(a.joins.size() >= 6);
+  a.joinAps.resize(6);
+  CHECK((a.joinAps == std::vector<int>{1, 2, 9, 3, 9, 1}));
+  JoinSim d;
+  d.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh")};
+  d.aps = {ap("Mesh", -50, 1), ap("Mesh", -60, 2)};
+  d.works = {"p"};
+  d.refuse = {1};
+  d.start();
+  // A record goes with its credential.
+  JoinSim c;
+  c.cands = d.cands;
+  c.aps = d.aps;
+  c.works = {"p"};
+  c.refuse = {1};
+  c.start();
+  CHECK(c.runUntil([&] { return c.connected; }, 10000));
+  c.setCands({cand("c9", WIFI_ROLE_PRIMARY, false, "Mesh")});
+  CHECK(c.j.apJoinFails("p", b1) == 0);
+  // More access points than records: the oldest failure makes room, nothing breaks.
+  JoinSim m;
+  m.cands = d.cands;
+  for (uint8_t i = 1; i <= 12; i++) m.aps.push_back(ap("Mesh", static_cast<int8_t>(-40 - i), i));
+  m.start();
+  m.runUntil([&] { return false; }, 120000, 100);
+  CHECK(std::set<int>(m.joinAps.begin(), m.joinAps.end()).size() >= 8);
+}
+
+struct FlakyDay {
+  double onA = 0;     // share of the day on A
+  int offline = 0;    // seconds without a network
+  int drops = 0;
+};
+
+// A day next to A (1, -60 dBm), which refuses for the first `refuseS` seconds, and B (2), whose
+// link drops every 60 to 240 s (or never). hang: a refusal is a timeout, not an answer.
+static FlakyDay flakyDay(int levelB, uint32_t refuseS, bool hang, bool drops = true) {
+  std::mt19937 rng(7);
+  std::uniform_int_distribution<uint32_t> life(60, 240);
+  FlakyDay r;
+  JoinSim s;
+  s.level = [&](uint8_t b) { return b == 1 ? -60 : levelB; };
+  s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh")};
+  s.aps = {ap("Mesh", -60, 1), ap("Mesh", static_cast<int8_t>(levelB), 2)};
+  s.works = {"p"};
+  s.refuse = {1};
+  s.hang = hang;
+  s.start();
+  uint32_t dropAt = 0;
+  int onA = 0;
+  for (uint32_t t = 0; t < 86400; t++) {
+    if (t == refuseS) s.refuse = {};
+    const bool onB = s.connected && s.bssid[5] == 2;
+    if (!onB) {
+      dropAt = 0;
+    } else if (!dropAt) {
+      dropAt = t + life(rng);
+    } else if (drops && t >= dropAt) {
+      s.connected = false;
+      dropAt = 0;
+      r.drops++;
+    }
+    s.tick(1000);
+    r.offline += !s.connected;
+    onA += s.connected && s.bssid[5] == 1;
+  }
+  r.onA = onA / 86400.0;
+  return r;
+}
+
+static void testApBriefRefusal() {
+  // A was only starting: at the first outage some minutes later the switch is back on it, with B
+  // very weak and with B good enough that no roam scan ever runs.
+  for (const int b : {-86, -65}) {
+    for (const bool hang : {false, true}) {
+      const FlakyDay r = flakyDay(b, 20, hang);
+      printf("  A refuses 20 s, B at %d%s: %.1f%% on A, %d drops, %d s offline\n", b, hang ? ", timeouts" : "",
+             r.onA * 100, r.drops, r.offline);
+      CHECK(r.onA > 0.98 && r.drops <= 8 && r.offline < 120);
+    }
+  }
+  // A refuses every join, for ever: B carries the switch. A costs one try in kWifiJoinFailKeepMs at
+  // most, and only at an outage or a move.
+  for (const int b : {-86, -65}) {
+    for (const bool hang : {false, true}) {
+      const FlakyDay r = flakyDay(b, 1000000, hang);
+      printf("  A always refuses, B at %d%s: %d drops, %d s offline\n", b, hang ? ", timeouts" : "", r.drops,
+             r.offline);
+      CHECK(r.onA == 0);
+      CHECK(r.offline - r.drops * 3 <= 86400 / static_cast<int>(kWifiJoinFailKeepMs / 1000) * (hang ? 16 : 2));
+    }
+    // With a steady B only the moves cost time: 15 minutes apart, then up to two hours.
+    const FlakyDay q = flakyDay(b, 1000000, true, false);
+    printf("  A always refuses, steady B at %d, timeouts: %d s offline\n", b, q.offline);
+    CHECK(q.onA == 0 && q.offline <= 180);
+  }
+}
+
+static void testApFailedMove() {
+  JoinSim s;
+  meshOn1(s, -78, -60);
+  s.refuse = {2};
+  s.joinAps.clear();
+  CHECK(s.runUntil([&] { return !s.joinAps.empty(); }, kWifiRoamScanMs + 2 * kWifiRoamConfirmMs, 1000));
+  CHECK(s.j.moving());
+  const int scans = s.count(WJA_SCAN);
+  CHECK(s.runUntil([&] { return s.j.state() == WifiJoin::ST_CONNECTED; }, 3000));
+  // Straight back to the access point it left, without a scan.
+  CHECK((s.joinAps == std::vector<int>{2, 1}));
+  CHECK(s.count(WJA_SCAN) == scans);
+  CHECK(s.bssid[5] == 1 && !s.j.moving());
+  CHECK(s.j.moveHold() == 0);  // it did not move
+  uint8_t b2[6] = {0, 0, 0, 0, 0, 2};
+  CHECK(s.j.apRoamFails("p", b2) == 1 && s.j.apJoinFails("p", b2) == 1);
+  // Tried again only after 15, 30, 60, 120, 120 minutes (plus the wait for the next scan).
+  std::vector<uint32_t> at = {s.now};
+  size_t seen = s.joinAps.size();
+  s.runUntil([&] {
+    for (; seen < s.joinAps.size(); seen++) {
+      if (s.joinAps[seen] == 2) at.push_back(s.now);
+    }
+    return at.size() == 6;
+  }, 8u * 3600u * 1000u, 1000);
+  CHECK(at.size() == 6);
+  const uint32_t want[] = {15, 30, 60, 120, 120};
+  for (size_t i = 1; i < at.size(); i++) {
+    const uint32_t gap = at[i] - at[i - 1];
+    CHECK(gap >= want[i - 1] * 60000u - 5000u && gap <= want[i - 1] * 60000u + kWifiRoamScanMaxMs + 2 * kWifiRoamConfirmMs);
+  }
+  // A day without another failed move: the doubling starts over.
+  JoinSim y;
+  meshOn1(y, -78, -60);
+  y.refuse = {2};
+  CHECK(y.runUntil([&] { return y.j.apRoamFails("p", b2) == 1; }, kWifiRoamScanMs + 2 * kWifiRoamConfirmMs, 1000));
+  y.aps.pop_back();
+  y.runUntil([&] { return false; }, kWifiApFailForgetMs - 60000, 1000);
+  CHECK(y.j.apRoamFails("p", b2) == 1);
+  y.runUntil([&] { return false; }, 120000, 1000);
+  CHECK(y.j.apRoamFails("p", b2) == 0);
+  // A healthy third one is still a target meanwhile.
+  s.aps.push_back(ap("Mesh", -62, 3));
+  CHECK(s.runUntil([&] { return s.bssid[5] == 3; }, kWifiRoamScanMaxMs + 2 * kWifiRoamConfirmMs, 1000));
+  // A move that hangs is given up after 7 s (a press waits for it).
+  JoinSim h;
+  meshOn1(h, -78, -60);
+  h.refuse = {2};
+  h.hang = true;
+  CHECK(h.runUntil([&] { return h.j.moving(); }, kWifiRoamScanMs + 2 * kWifiRoamConfirmMs, 1000));
+  const uint32_t t0 = h.now;
+  CHECK(h.runUntil([&] { return !h.j.moving(); }, 20000));
+  CHECK(h.bssid[5] == 1 && h.now - t0 <= kWifiMoveAttemptMs + 500);
+  // The way back fails too: an outage pass, which starts with the old one, not the refusing target.
+  JoinSim o;
+  meshOn1(o, -78, -60);
+  o.refuse = {1, 2};
+  o.joinAps.clear();
+  CHECK(o.runUntil([&] { return o.joinAps.size() >= 2; }, kWifiRoamScanMs + 2 * kWifiRoamConfirmMs));
+  o.refuse = {2};
+  CHECK(o.runUntil([&] { return o.j.state() == WifiJoin::ST_CONNECTED; }, 10000));
+  CHECK((o.joinAps == std::vector<int>{2, 1, 1}));
+}
+
+static void testApUrgent() {
+  // A press without an answer at a poor signal: a scan at once, no 30 s wait, and the move.
+  JoinSim s;
+  meshOn1(s, -78, -70);
+  s.inputBusy = true;
+  s.tick(100);
+  s.inputBusy = false;
+  s.netBusy = true;
+  s.hueNoAnswer = true;
+  const int scans = s.count(WJA_SCAN);
+  s.tick(100);
+  s.runUntil([&] { return false; }, 3000);
+  CHECK(s.count(WJA_SCAN) == scans);  // another job is queued or running: not yet
+  s.netBusy = false;
+  CHECK(s.tick(100).kind == WJA_SCAN);
+  CHECK(s.runUntil([&] { return s.bssid[5] == 2; }, 1000));  // 8 dB, one scan
+  // Never at a good signal, and never for an answer (an HTTP error is one).
+  JoinSim g;
+  meshOn1(g, -65, -40);
+  g.hueNoAnswer = true;
+  g.runUntil([&] { return false; }, 60000);
+  CHECK(g.count(WJA_SCAN) == 1);
+  JoinSim e;
+  meshOn1(e, -78, -60);
+  e.hueAnswered = true;
+  e.runUntil([&] { return false; }, 60000);
+  CHECK(e.count(WJA_SCAN) == 1);
+  // An update that waits for its confirmation: no scan for a press, nor a normal one, and not
+  // later for that press; after 10 minutes the switch looks again even if it never confirms.
+  JoinSim o;
+  meshOn1(o, -78, -60);
+  o.otaPending = true;
+  o.hueNoAnswer = true;
+  o.runUntil([&] { return false; }, kWifiOtaHoldMs - 5000, 1000);
+  CHECK(o.count(WJA_SCAN) == 1);
+  CHECK(o.runUntil([&] { return o.bssid[5] == 2; }, kWifiRoamConfirmMs + 10000, 1000));
+  // The download itself: never, however long it takes.
+  JoinSim dl;
+  meshOn1(dl, -78, -60);
+  dl.otaPending = dl.netBusy = true;
+  dl.hueNoAnswer = true;
+  dl.runUntil([&] { return false; }, 3 * kWifiOtaHoldMs, 1000);
+  CHECK(dl.count(WJA_SCAN) == 1 && dl.joins.size() == 1);
+  // A press during the scan stops it in the same step; the look comes again after its 20 s.
+  JoinSim i;
+  meshOn1(i, -78, -70);
+  i.holdScan = true;
+  i.hueNoAnswer = true;
+  CHECK(i.tick(100).kind == WJA_SCAN);
+  const uint32_t t0 = i.now;
+  i.inputBusy = true;
+  CHECK(i.tick(100).kind == WJA_SCAN_STOP);
+  i.inputBusy = false;
+  CHECK(i.runUntil([&] { return i.scanRunning; }, 60000));
+  CHECK(i.now - t0 >= kWifiUrgentGapMs);
+  // Stopped ones do not count for the back-off: again 20 s later, not 40 or 80.
+  for (int n = 0; n < 4; n++) {
+    const uint32_t t1 = i.now;
+    i.inputBusy = true;
+    CHECK(i.tick(100).kind == WJA_SCAN_STOP);
+    i.inputBusy = false;
+    i.hueNoAnswer = true;
+    CHECK(i.runUntil([&] { return i.scanRunning; }, kWifiUrgentGapMs + 1000));
+    CHECK(i.now - t1 >= kWifiUrgentGapMs);
+  }
+  // Results that arrive while a press is under way: no move.
+  i.inputBusy = true;
+  i.finishScan();
+  i.tick(100);
+  CHECK(i.bssid[5] == 1);
+  // A press that got its answer meanwhile ends it.
+  JoinSim a;
+  meshOn1(a, -78, -70);
+  a.netBusy = true;
+  a.hueNoAnswer = true;
+  a.tick(100);
+  a.hueAnswered = true;
+  a.tick(100);
+  a.netBusy = false;
+  a.runUntil([&] { return false; }, 20000);
+  CHECK(a.count(WJA_SCAN) == 1);
+  // It keeps for a minute only.
+  JoinSim k;
+  meshOn1(k, -78, -70);
+  k.netBusy = true;
+  k.hueNoAnswer = true;
+  k.runUntil([&] { return false; }, kWifiUrgentKeepMs + 1000);
+  k.netBusy = false;
+  k.runUntil([&] { return false; }, 5000);
+  CHECK(k.count(WJA_SCAN) == 1);
+}
+
+static void testApBridgeDown() {
+  // The Bridge is off and someone presses every 5 s for two hours, between two access points that
+  // each look 8 dB better from the other one.
+  JoinSim s;
+  uint8_t cur = 1;
+  s.level = [&](uint8_t b) { return b == cur ? -78 : -70; };
+  meshOn1(s, -78, -70);
+  const int scans = s.count(WJA_SCAN);
+  const size_t joins = s.joins.size();
+  for (int t = 0; t < 7200; t++) {
+    if (t % 5 == 0) s.hueNoAnswer = true;
+    s.inputBusy = t % 5 == 4;
+    s.tick(1000);
+    cur = s.bssid[5];
+  }
+  CHECK(s.count(WJA_SCAN) - scans <= 14);  // 20 s doubling to 15 minutes, not 360
+  CHECK(s.joins.size() - joins <= 4);      // one move, then only after each stay
+  CHECK(s.j.urgentGap() == kWifiUrgentGapMaxMs);
+  // The Bridge answers: the next press without an answer is looked at within 20 s again.
+  s.inputBusy = false;
+  s.hueAnswered = true;
+  s.tick(1000);
+  CHECK(s.j.urgentGap() == kWifiUrgentGapMs);
+  // Without an answer since the move there is no second one; with one there is.
+  JoinSim m;
+  uint8_t c2 = 1;
+  m.level = [&](uint8_t b) { return b == c2 ? -78 : -70; };
+  meshOn1(m, -78, -70);
+  m.hueNoAnswer = true;
+  CHECK(m.runUntil([&] { return m.bssid[5] == 2; }, 2000));
+  c2 = 2;
+  m.runUntil([&] { return false; }, 30000, 1000);
+  m.hueNoAnswer = true;
+  m.runUntil([&] { return false; }, 30000, 1000);
+  CHECK(m.bssid[5] == 2 && m.count(WJA_SCAN) == 3);
+  m.hueAnswered = true;
+  m.runUntil([&] { return false; }, 30000, 1000);
+  m.hueNoAnswer = true;
+  CHECK(m.runUntil([&] { return m.bssid[5] == 1; }, 30000, 1000));
+}
+
+static void testApUpdateAndDriver() {
+  // On the backup an unconfirmed update holds the scans, but not for ever: a hotspot without
+  // internet would keep the switch from home.
+  JoinSim b;
+  b.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Casa"), cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+  b.aps = {ap("Phone", -40, 7)};
+  b.works = {"p", "b"};
+  b.refuse = {};
+  b.works.erase("p");
+  b.otaPending = true;
+  b.start();
+  CHECK(b.runUntil([&] { return b.on == "b"; }, kWifiBackupAfterMs + 60000, 500));
+  b.works.insert("p");
+  b.aps.push_back(ap("Casa", -50, 1));
+  b.runUntil([&] { return false; }, kWifiOtaHoldMs - 5000, 1000);
+  CHECK(b.on == "b");
+  CHECK(b.runUntil([&] { return b.on == "p"; }, 60000, 1000));
+  // The driver changes access point by itself: the smoothed signal starts again there.
+  JoinSim d;
+  meshOn1(d, -80, -80);
+  d.runUntil([&] { return false; }, 60000, 1000);
+  CHECK(d.j.signal() == -80);
+  d.bssid[5] = 2;
+  d.rssi = -72;
+  d.tick(1000);
+  CHECK(d.j.signal() == -72);
+  // Improv cuts a move and joins: not counted as a move.
+  JoinSim u;
+  meshOn1(u, -78, -60);
+  u.refuse = {2};
+  u.hang = true;
+  CHECK(u.runUntil([&] { return u.j.moving(); }, kWifiRoamScanMs + 2 * kWifiRoamConfirmMs, 1000));
+  u.usbBusy = true;
+  u.tick(100);
+  CHECK(!u.j.moving());
+  u.connected = true;
+  u.j.noteExternalJoined("p", u.now);
+  u.usbBusy = false;
+  u.tick(100);
+  CHECK(u.j.state() == WifiJoin::ST_CONNECTED && u.j.moveHold() == 0);
+  // Across the 49-day wrap of millis(): the schedule and a failed move's window hold.
+  JoinSim w;
+  w.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh")};
+  w.aps = {ap("Mesh", -78, 1)};
+  w.works = {"p"};
+  w.start(0xFFFFFFFFu - 4u * 60u * 1000u);
+  CHECK(w.runUntil([&] { return w.connected; }, 10000));
+  w.aps.push_back(ap("Mesh", -60, 2));
+  w.refuse = {2};
+  w.joinAps.clear();
+  w.runUntil([&] { return false; }, 14u * 60u * 1000u, 1000);
+  CHECK((w.joinAps == std::vector<int>{2, 1}));
+}
+
 int main() {
   testBase64Url();
   testPctDecode();
@@ -1725,6 +2320,15 @@ int main() {
   testJoinNetBusy();
   testJoinFallback();
   testJoinEraseRearm();
+  testApSchedule();
+  testApMargin();
+  testApNoBackAndForth();
+  testApRefusedJoin();
+  testApBriefRefusal();
+  testApFailedMove();
+  testApUrgent();
+  testApBridgeDown();
+  testApUpdateAndDriver();
   printf("test_wifi (kEraseDroppedWithoutSameRole=%d): %d checks, %d failures\n",
          kEraseDroppedWithoutSameRole ? 1 : 0, gChecks, gFailures);
   return gFailures ? 1 : 0;

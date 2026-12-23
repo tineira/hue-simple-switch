@@ -4,6 +4,15 @@ User-facing release notes for the Simple switch (XIAO ESP32-C6 with wired button
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.11.0 — 2026-12-23
+
+- In a home with several Wi-Fi access points under one name, the switch now starts to look for a better one at a less weak signal than before, first after about 3 minutes and then less often while it finds none.
+- While the signal is weak, a smaller improvement is enough to change access point.
+- When an access point refuses the switch while it connects, the switch can try another one of the same network next. A few minutes later, the one that refused can be chosen again.
+- If you press a button at a weak signal and the Hue Bridge does not answer, the switch can look for a better access point without waiting until nobody has used it for a while.
+- A button pressed while the switch changes access point waits for the connection. If that takes more than 10 seconds, the press of a push button is dropped.
+- The switch tells the console which access point it is on, how long it spent on each one, and how long it was without Wi-Fi since it last started. It sends only a short part of each access point's address, never the full one.
+
 ### 0.10.0 — 2026-12-22
 
 - The console can show how the switch's Wi-Fi is doing: the signal where it sits, how many times it lost Wi-Fi since it last started, and why the last time. Open the switch's details on the Switches page. That tells you whether a switch that goes offline now and then has a weak signal where it is, for example one that needs a Wi-Fi access point closer to it.

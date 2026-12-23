@@ -2,6 +2,8 @@
 
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
+#include <WiFi.h>
+#include <atomic>
 #include "config.h"
 #include "json_util.h"
 
@@ -64,6 +66,23 @@ inline void hueNoteAuth(int code, const String *body, bool withKey) {
     gHueAuthRejected = false;
     gHuePairTimeout = false;
     gHueBridgeMissing = false;
+  }
+}
+
+// Whether the Bridge answered a gesture's request, for the Wi-Fi join machine (home_wifi.h takes
+// and clears both each pass): no answer at a poor signal looks for a better access point at once.
+// Only the calls the Hue worker makes report here (hueGetOn, huePut, hueRecallScene), so a
+// console sync's or a re-pair's failure never counts. Any HTTP status is an answer. No answer
+// while the link is down is not news to the join machine.
+inline std::atomic<bool> gHueNoAnswer{false};
+inline std::atomic<bool> gHueAnswered{false};
+
+inline void hueNoteGestureCall(int code) {
+  if (code > 0) {
+    gHueNoAnswer = false;
+    gHueAnswered = true;
+  } else if (WiFi.status() == WL_CONNECTED) {
+    gHueNoAnswer = true;
   }
 }
 
@@ -171,6 +190,7 @@ inline bool hueGetOn(const HueCreds &c, const char *rtype, const char *rid, bool
   }
   String body;
   const int code = hueHttpKey(hueResourceUrl(c, rtype, rid), "GET", nullptr, &body, c.key, true);
+  hueNoteGestureCall(code);
   LOG("Hue GET %s/%s %d\n", rtype, rid, code);
   if (code != HTTP_CODE_OK) {
     LOGLN(body);
@@ -194,6 +214,7 @@ inline bool huePut(const HueCreds &c, const char *rtype, const char *rid, const 
   }
   String body;
   const int code = hueHttpKey(hueResourceUrl(c, rtype, rid), "PUT", payload, &body, c.key, true);
+  hueNoteGestureCall(code);
   LOG("Hue PUT %s/%s %d -> %s\n", rtype, rid, code, what);
   if (code != HTTP_CODE_OK) {
     LOGLN(body);
@@ -256,6 +277,7 @@ inline int hueRecallScene(const HueCreds &c, const char *rid) {
   const int code =
       hueHttpKey(hueResourceUrl(c, "scene", rid), "PUT", "{\"recall\":{\"action\":\"active\"}}", &body, c.key,
                  true);
+  hueNoteGestureCall(code);
   LOG("Hue recall scene/%s %d\n", rid, code);
   if (code != HTTP_CODE_OK) {
     LOGLN(body);

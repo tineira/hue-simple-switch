@@ -27,6 +27,8 @@
 // turn-around as one PUT between jobs, so a cycle never blocks other channels and they delay it
 // by at most one job. A turn-around is skipped while its channel has a release queued: the
 // release cancels it and sends the stop. Without a task, the loop runs due turn-arounds.
+// While the switch moves between access points by its own choice (gWifiMoving, a few seconds), a
+// job waits for the link instead of being skipped; the expiry above still counts from its press.
 // A full channel drops the new event (and the loop does not open a hold for it).
 //
 // Shared state:
@@ -117,6 +119,17 @@ inline HueCreds hueCredsCopy() {
 }
 
 inline void hueWorkerRunPending();
+
+// The join machine is between networks on purpose. Set by the loop (home_wifi.h) before it leaves
+// the old one and cleared once it is on a network or gave up; the join timeouts bound it.
+inline volatile bool gWifiMoving = false;
+
+// Hue task only (the loop, which runs the moves, must not wait for itself).
+inline void hueJobAwaitMove(const HueJobEntry &job) {
+  while (gWifiMoving && !((job.flags & HJF_MAY_EXPIRE) && (millis() - job.atMs) > kHueJobStaleMs)) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
 
 // Loop task only. false: the channel's queue was full and the event was dropped.
 inline bool hueJobPost(size_t i, uint8_t event, uint8_t flags) {
@@ -518,6 +531,7 @@ inline void hueWorkerTask(void *) {
       ulTaskNotifyTake(pdTRUE, wait == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(wait) + 1);
       continue;
     }
+    hueJobAwaitMove(job);
     hueJobRun(ch, job, creds);
     LOG("hue task: stack free %u, heap min %u\n", static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
         static_cast<unsigned>(ESP.getMinFreeHeap()));
