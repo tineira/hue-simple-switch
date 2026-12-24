@@ -109,6 +109,33 @@ static void huePairApplySync() {
   gNeedConsoleSync = true;
 }
 
+// Someone pressed Restart in the console (restart_offer.h): once nothing is under way. The console
+// task ended its poll and saved what it brought before it asked. Nothing is erased; the outputs of
+// this board drive no light, so none changes.
+static void restartTick(unsigned long now) {
+  // A contact that stays closed longer than any gesture (a dim hold ends at 30 s) is a stuck button
+  // or a lever wired as one: it does not hold the restart back. Except BOOT, a strapping pin.
+  static const unsigned long kRestartStuckMs = 60000;
+  static unsigned long inputsQuietAt = 0;
+  if (!gInputsBusy) {
+    inputsQuietAt = now;
+  }
+  const bool inputsQuiet = !gInputsBusy || (now - inputsQuietAt >= kRestartStuckMs && digitalRead(kChannels[0].gpio) == HIGH);
+  const RestartAsk ask = restartAskGet();
+  if (!ask.wanted) {
+    return;
+  }
+  const bool idle = !gConsoleNetActive && inputsQuiet && hueWorkerIdle() && !huePairBusy() && !gHueRepairActive &&
+                    !usbWifiBusy() && !gWifiMoving && !gWifiScanActive && !gWifiErasePending &&
+                    gWifiJoin.state() == WifiJoin::ST_CONNECTED;
+  if (!restartDue(ask, wifiApSnapshot().boot, idle)) {
+    return;
+  }
+  LOGLN("console: restart asked, restarting");
+  delay(50);
+  ESP.restart();
+}
+
 void loop() {
   const unsigned long now = millis();
   usbPoll();
@@ -121,6 +148,7 @@ void loop() {
   // Which network, when to scan, move or restart: wifi_join.h (after channelsPoll, so an input
   // edge stops a scan in the same pass).
   wifiLoop(now, usbWifiBusy());
+  restartTick(now);
 
   if (!sta) {
     gWifiWasUp = false;

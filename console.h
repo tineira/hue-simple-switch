@@ -13,9 +13,10 @@
 #include "recipes.h"
 #include "snapshot.h"
 #include "home_wifi.h"
+#include "restart_offer.h"
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "0.11.0"
+#define FIRMWARE_VERSION "0.12.0"
 #endif
 
 // Fallback cadence when the console sends no X-Poll-Sec (older console).
@@ -39,6 +40,25 @@ inline unsigned long gConsolePollMs = 0;
 // NVS took a new rev: poll once more right away so the console sees it applied.
 inline bool gConsoleConfirmPoll = false;
 inline unsigned long gConsoleLastRegisterMs = 0;
+
+// Restart asked from the console (restart_offer.h). gRestartOffer is the console task's: what the
+// running poll was answered. gRestartAsk is what the loop does once idle (restartTick, the .ino).
+inline RestartAsk gRestartOffer{false, 0};
+inline portMUX_TYPE gRestartMux = portMUX_INITIALIZER_UNLOCKED;
+inline RestartAsk gRestartAsk{false, 0};
+
+inline void restartAskSet(const RestartAsk &a) {
+  portENTER_CRITICAL(&gRestartMux);
+  gRestartAsk = a;
+  portEXIT_CRITICAL(&gRestartMux);
+}
+
+inline RestartAsk restartAskGet() {
+  portENTER_CRITICAL(&gRestartMux);
+  const RestartAsk a = gRestartAsk;
+  portEXIT_CRITICAL(&gRestartMux);
+  return a;
+}
 inline String gConsoleUrlNvs;
 inline String gConsoleTokenNvs;
 
@@ -279,6 +299,7 @@ inline bool consoleFetchConfig() {
   // A list parsed by an earlier sync that returned before applying it (HUECLR, a re-pair) is
   // never applied by a later one: it may predate a HUECLR and a new HUENET.
   gWifiNetPending = false;
+  gRestartOffer = RestartAsk{false, 0};
   if (!consoleConfigured()) {
     return false;
   }
@@ -292,6 +313,7 @@ inline bool consoleFetchConfig() {
   otaAppendQuery(path);
   char sentNetError[20];
   wifiAppendQuery(path, sentNetError);  // net, wifi, net_error once
+  uint32_t sentBoot = 0;
   {
     // Signal, drops since start, the last drop's reason and up time (console docs/device-api.md,
     // "Wi-Fi report"). The console ignores them before it knows them, so they go on every poll.
@@ -305,9 +327,11 @@ inline bool consoleFetchConfig() {
     }
     // Time on each access point and without Wi-Fi, as totals since the start (contract #124).
     char apTime[kWifiApQueryMax];
-    if (wifiApQuery(apTime, sizeof(apTime), wifiApSnapshot())) {
+    const WifiApTimes ap = wifiApSnapshot();
+    if (wifiApQuery(apTime, sizeof(apTime), ap)) {
       path += apTime;
     }
+    sentBoot = ap.boot;
   }
   String body;
   unsigned long pollSec = 0;
@@ -347,6 +371,7 @@ inline bool consoleFetchConfig() {
   }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
+  gRestartOffer = RestartAsk{restartParse(body.c_str(), sentBoot), sentBoot};
   // Likewise `networks`: read now, applied by consoleDoSync once this body is freed. Only from an
   // https:// console (verified TLS): a plain-http LAN console gets no password changes applied.
   if (consoleBaseUrl().startsWith("https://")) {
@@ -443,10 +468,15 @@ inline void consoleDoSync() {
     gWifiPollSeq = gWifiPollSeq + 1;
   }
   // The poll's connection is closed and its body freed: the download runs alone (spec §4.1).
+  bool otaStarted = false;
   if (gNvsEpoch == epoch && consoleConfigured() && !gHueRepairActive) {
-    otaMaybeApply();
+    otaStarted = otaMaybeApply();
   }
   gOtaOfferValid = false;
+  // Last: by now what this poll brought is saved. A failed poll leaves an earlier ask as it was.
+  if (polled) {
+    restartAskSet(restartAfterPoll(gRestartOffer.wanted, gRestartOffer.boot, otaStarted));
+  }
 }
 
 inline void consoleWorkerTask(void *) {

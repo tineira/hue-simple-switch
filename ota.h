@@ -35,6 +35,7 @@
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
 #include "ota_offer.h"
+#include "restart_offer.h"
 
 // Retry a failed offer at most this often; size and sha block that version until reboot.
 static const unsigned long kOtaRetryMs = 60UL * 60UL * 1000UL;
@@ -153,16 +154,18 @@ inline void otaPollAccepted() {
 inline bool otaInputsQuiet() { return !gInputsBusy && hueWorkerIdle() && !gHueRepairActive; }
 
 inline bool otaShouldStart(const OtaOffer &o) {
-  if (strcmp(o.version, FIRMWARE_VERSION) == 0) {
-    return false;
-  }
-  if (strcmp(o.version, gOtaBlockedVersion) == 0) {
-    LOG("ota %s: not retried until reboot\n", o.version);
-    return false;
-  }
-  if (strcmp(o.version, gOtaFailedVersion) == 0 && millis() - gOtaFailedMs < kOtaRetryMs) {
-    LOG("ota %s: retry after an hour\n", o.version);
-    return false;
+  switch (otaGo(o.version, FIRMWARE_VERSION, gOtaBlockedVersion, gOtaFailedVersion, millis() - gOtaFailedMs,
+                kOtaRetryMs)) {
+    case OTA_GO:
+      break;
+    case OTA_GO_BLOCKED:
+      LOG("ota %s: not retried until reboot\n", o.version);
+      return false;
+    case OTA_GO_WAIT:
+      LOG("ota %s: retry after an hour\n", o.version);
+      return false;
+    default:
+      return false;
   }
   if (!otaInputsQuiet()) {
     LOGLN("ota: input or Hue call busy, next poll");
@@ -325,19 +328,20 @@ inline bool otaDownload(const OtaOffer &o) {
   return true;
 }
 
-// After the poll that carried the offer, its connection closed and its body freed.
-inline void otaMaybeApply() {
+// After the poll that carried the offer, its connection closed and its body freed. true: the
+// update was tried and failed (a good one never returns); false: there was none to try now.
+inline bool otaMaybeApply() {
   if (!gOtaOfferValid) {
-    return;
+    return false;
   }
   gOtaOfferValid = false;
   const OtaOffer o = gOtaOffer;
   if (!otaShouldStart(o)) {
-    return;
+    return false;
   }
   LOG("ota: %s -> %s (%u bytes)\n", FIRMWARE_VERSION, o.version, static_cast<unsigned>(o.size));
   if (!otaDownload(o)) {
-    return;
+    return true;
   }
   Preferences p;
   if (p.begin("ota", false)) {
@@ -347,4 +351,5 @@ inline void otaMaybeApply() {
   LOG("ota: %s written, restarting\n", o.version);
   delay(200);
   ESP.restart();
+  return true;
 }

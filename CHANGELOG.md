@@ -4,6 +4,12 @@ User-facing release notes for the Simple switch (XIAO ESP32-C6 with wired button
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.12.0 — 2026-12-23
+
+- You can restart the switch from the console, without taking it off the wall: press Restart in its details on the Switches page. It restarts at its next check-in and keeps its Wi-Fi, its Bridge and its settings. No light changes.
+- If the Bridge's answer is cut off while the switch reads your lights, rooms and scenes, the console keeps the last complete list. Before, the lights that had not arrived could disappear from the console.
+- If the switch is on the backup Wi-Fi network and the strongest access points of your home network refuse it, it now goes on to the weaker ones and gets back home. Before, it could stay on the backup.
+
 ### 0.11.0 — 2026-12-23
 
 - In a home with several Wi-Fi access points under one name, the switch now starts to look for a better one at a less weak signal than before, first after about 3 minutes and then less often while it finds none.

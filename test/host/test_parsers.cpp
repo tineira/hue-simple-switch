@@ -10,6 +10,7 @@
 #include "json_util.h"
 #include "recipes.h"
 #include "ota_offer.h"
+#include "restart_offer.h"
 #include "channel_input.h"
 #include "hue_jobs.h"
 #include "hue_scan.h"
@@ -336,6 +337,100 @@ static void testSinkOverflowCountsEachDrop() {
   CHECK(sink.objects == 2);
   CHECK(!sink.overflow);
   CHECK(sink.dropped == 0);
+}
+
+// A body cut short hands over whole objects, so only the end of data[] says the list is complete
+// (snapshot.h refuses it otherwise: the console would lose the lights that did not arrive).
+static void testSinkCutBody() {
+  const std::string body =
+      "{\"errors\":[],\"data\":[{\"id\":\"a\",\"metadata\":{\"name\":\"One ] }\"}},{\"id\":\"b\",\"n\":[1,[2]]}]}";
+  const size_t end = body.size() - 1;  // up to and with the ']' that ends data[]
+  for (size_t cut = 0; cut <= body.size(); cut++) {
+    for (size_t step : {size_t(1), size_t(16)}) {
+      JsonDataSink sink;
+      sinkRun(body.substr(0, cut), step, &sink);
+      CHECK(sink.complete() == (cut >= end));
+      CHECK(!sink.complete() || sink.objects == 2);
+    }
+  }
+  // Many lights, with and without the last one.
+  std::string many = "{\"data\":[";
+  for (int i = 0; i < 300; i++) many += (i ? ",{\"id\":\"l" : "{\"id\":\"l") + std::to_string(i) + "\"}";
+  JsonDataSink all;
+  sinkRun(many + "]}", 512, &all);
+  CHECK(all.complete() && all.objects == 300);
+  JsonDataSink part;
+  sinkRun(many, 512, &part);
+  CHECK(!part.complete() && part.objects == 300);
+  // An empty list is complete; an answer without one, or nothing at all, is not. Neither is one whose
+  // actions are cut inside.
+  for (const auto &c : std::vector<std::pair<std::string, bool>>{{"{\"errors\":[],\"data\":[]}", true},
+                                                                  {"{\"errors\":[{\"description\":\"x\"}]}", false},
+                                                                  {"", false},
+                                                                  {"{\"data\":[{\"id\":\"s\",\"actions\":[{\"a\":[1]}", false}}) {
+    JsonDataSink s;
+    sinkRun(c.first, 1, &s);
+    CHECK(s.complete() == c.second);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// restart_offer.h: the console's Restart (contract #125)
+
+static void testRestartParse() {
+  const uint32_t boot = 0x9f2c01abu;
+  CHECK(restartParse("{\"rev\":3,\"restart\":{\"boot\":\"9f2c01ab\"},\"recipes\":[]}", boot));
+  CHECK(restartParse("{\"rev\":3,\"restart\": {\n \"boot\":\"9f2c01ab\" }}", boot));
+  CHECK(restartParse("{\"restart\":{\"boot\":\"0000000a\"}}", 10));
+  // Another start's number, or none.
+  CHECK(!restartParse("{\"restart\":{\"boot\":\"9f2c01ac\"}}", boot));
+  CHECK(!restartParse("{\"restart\":{\"boot\":\"9f2c01ab\"}}", 0x11111111u));
+  CHECK(!restartParse("{\"rev\":3,\"recipes\":[]}", boot));
+  CHECK(!restartParse(nullptr, boot));
+  CHECK(!restartParse("", boot));
+  // Malformed.
+  for (const char *b : {"null", "true", "\"9f2c01ab\"", "{}", "[]", "{\"boot\":null}", "{\"boot\":2670461355}", "{\"boot\":\"\"}",
+                        "{\"boot\":\"9F2C01AB\"}", "{\"boot\":\"9f2c01ab0\"}", "{\"boot\":\"09f2c01ab\"}",
+                        "{\"boot\":\"9f2c01a\"}", "{\"boot\":\"9f2c01ab"}) {
+    CHECK(!restartParse((std::string("{\"restart\":") + b + "}").c_str(), boot));
+  }
+  const std::string pad(200, 'x');
+  CHECK(!restartParse(("{\"restart\":{\"pad\":\"" + pad + "\",\"boot\":\"9f2c01ab\"}}").c_str(), boot));
+  // Next to an offer, in either order.
+  const std::string ota = "\"ota\":" + std::string("{\"version\":\"0.13.0\",\"url\":\"/f\",\"size\":5}");
+  CHECK(restartParse(("{" + ota + ",\"restart\":{\"boot\":\"9f2c01ab\"}}").c_str(), boot));
+  CHECK(restartParse(("{\"restart\":{\"boot\":\"9f2c01ab\"}," + ota + "}").c_str(), boot));
+}
+
+static void testRestartOnce() {
+  const std::string answer = "{\"restart\":{\"boot\":\"00000007\"}}";
+  const RestartAsk ask = restartAfterPoll(restartParse(answer.c_str(), 7), 7, false);
+  CHECK(!restartDue(ask, 7, false));  // busy: later
+  CHECK(restartDue(ask, 7, true));
+  // It restarted (or HUECLR ran): another number. The old ask and a repeated answer do nothing.
+  CHECK(!restartDue(ask, 8, true));
+  CHECK(!restartDue(restartAfterPoll(restartParse(answer.c_str(), 8), 8, false), 8, true));
+  // Cancelled: the next answer has none.
+  CHECK(!restartDue(restartAfterPoll(false, 7, false), 7, true));
+}
+
+static void testRestartWithOta() {
+  const uint32_t hour = 3600000;
+  struct Case {
+    const char *blocked;
+    const char *failed;
+    uint32_t since;
+    OtaGo go;
+  };
+  for (const Case &c : {Case{"", "", 0, OTA_GO}, Case{"", "0.13.0", hour, OTA_GO}, Case{"0.12.9", "0.12.9", 5, OTA_GO},
+                        Case{"", "0.13.0", hour - 1, OTA_GO_WAIT}, Case{"0.13.0", "0.13.0", 5, OTA_GO_BLOCKED},
+                        Case{"0.13.0", "0.13.0", 9 * hour, OTA_GO_BLOCKED}}) {
+    const OtaGo go = otaGo("0.13.0", "0.12.0", c.blocked, c.failed, c.since, hour);
+    CHECK(go == c.go);
+    // The update that starts wins; one held back does not keep the switch from restarting.
+    CHECK(restartDue(restartAfterPoll(true, 7, go == OTA_GO), 7, true) == (go != OTA_GO));
+  }
+  CHECK(otaGo("0.12.0", "0.12.0", "", "", 0, hour) == OTA_GO_SAME);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1492,6 +1587,10 @@ int main() {
   testSinkActionsPrimitive();
   testSinkOversizedObjectDropped();
   testSinkOverflowCountsEachDrop();
+  testSinkCutBody();
+  testRestartParse();
+  testRestartOnce();
+  testRestartWithOta();
   testParseConfig();
   testParseConfigRejects();
   testParseOldPayload();

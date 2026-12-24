@@ -1965,6 +1965,76 @@ static void testApRefusedJoin() {
   CHECK(std::set<int>(m.joinAps.begin(), m.joinAps.end()).size() >= 8);
 }
 
+// On the backup, with the `refusing` strongest access points of the home network refusing every
+// join: how long until the switch is on the weaker one that works. 0: never, in 7 days.
+static uint32_t homeFromBackup(int refusing) {
+  JoinSim s;
+  s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh"), cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+  s.aps = {ap("Phone", -40, 99)};
+  s.works = {"b"};
+  s.start();
+  CHECK(s.runUntil([&] { return s.connected; }, kWifiBackupAfterMs + 60000, 500));
+  CHECK(s.on == "b");
+  for (int i = 1; i <= refusing; i++) {
+    s.aps.push_back(ap("Mesh", static_cast<int8_t>(-45 - i), static_cast<uint8_t>(i)));
+    s.refuse.insert(static_cast<uint8_t>(i));
+  }
+  s.aps.push_back(ap("Mesh", -66, 50));
+  s.works.insert("p");
+  const uint32_t t0 = s.now;
+  return s.runUntil([&] { return s.on == "p"; }, 7u * 86400u * 1000u, 1000) ? s.now - t0 : 0;
+}
+
+static void testApRefusedFromBackup() {
+  for (int refusing = 0; refusing <= 4; refusing++) {
+    const uint32_t ms = homeFromBackup(refusing);
+    printf("  backup, %d stronger access points refuse: home after %u min\n", refusing, ms / 60000);
+    CHECK(ms && ms <= 60u * 60u * 1000u);
+  }
+}
+
+// The router was down for long (only it in sight, many refusals) and the switch is on the backup.
+// It works again, and a newcomer of the same network refuses: the newcomer must not go first for
+// hours just because it failed less often.
+static void testApBackAfterLongOutage() {
+  for (const bool hang : {false, true}) {
+    JoinSim s;
+    s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh"), cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+    s.aps = {ap("Mesh", -50, 1), ap("Phone", -40, 99)};
+    s.works = {"p", "b"};
+    s.refuse = {1};
+    s.hang = hang;
+    s.start();
+    CHECK(s.runUntil([&] { return s.on == "b"; }, kWifiBackupAfterMs + 120000, 500));
+    s.runUntil([] { return false; }, 2u * 3600u * 1000u, 1000);  // more refusals from the backup
+    CHECK(s.on == "b");
+    s.refuse = {2};
+    s.aps.push_back(ap("Mesh", -45, 2));
+    const uint32_t t0 = s.now;
+    CHECK(s.runUntil([&] { return s.on == "p"; }, 125u * 60u * 1000u, 1000));
+    printf("  router back after a long outage%s: home after %u min\n", hang ? ", timeouts" : "", (s.now - t0) / 60000);
+  }
+}
+
+// Two passwords for one network (a change under way) and five access points that refuse: every
+// failure is remembered, so the weaker one that works is reached.
+static void testApRefusedTwoCredentials() {
+  JoinSim s;
+  s.cands = {cand("p", WIFI_ROLE_PRIMARY, false, "Mesh"), cand("pn", WIFI_ROLE_PRIMARY, true, "Mesh"),
+             cand("b", WIFI_ROLE_BACKUP, false, "Phone")};
+  s.aps = {ap("Phone", -40, 99)};
+  s.works = {"b"};
+  s.start();
+  CHECK(s.runUntil([&] { return s.on == "b"; }, kWifiBackupAfterMs + 120000, 500));
+  for (int i = 1; i <= 5; i++) {
+    s.aps.push_back(ap("Mesh", static_cast<int8_t>(-45 - i), static_cast<uint8_t>(i)));
+    s.refuse.insert(static_cast<uint8_t>(i));
+  }
+  s.aps.push_back(ap("Mesh", -66, 50));
+  s.works.insert("p");
+  CHECK(s.runUntil([&] { return s.on == "p"; }, 4u * 3600u * 1000u, 1000));
+}
+
 struct FlakyDay {
   double onA = 0;     // share of the day on A
   int offline = 0;    // seconds without a network
@@ -2325,6 +2395,9 @@ int main() {
   testApNoBackAndForth();
   testApRefusedJoin();
   testApBriefRefusal();
+  testApRefusedFromBackup();
+  testApBackAfterLongOutage();
+  testApRefusedTwoCredentials();
   testApFailedMove();
   testApUrgent();
   testApBridgeDown();
