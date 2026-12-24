@@ -25,7 +25,11 @@
 //   - a refused join tries another access point of that network next (once per pass and
 //     credential), and later passes start with the one with the fewest failures. That counts for
 //     kWifiJoinFailKeepMs after the last refusal only: an access point that was just starting gets
-//     its chance at the next outage, and one that always refuses costs one try each time;
+//     its chance at the next outage, and one that always refuses costs one try each time. It ends
+//     only on a home network: tries from the backup are so far apart that each one would start
+//     with the same access points and never reach a weaker one that works. A count goes at most
+//     one past the lowest of the others in sight, so one that was down for long is not behind a
+//     newcomer for hours;
 //   - a failed move goes straight back to the access point it left, and keeps the target out of
 //     moves for kWifiRoamWindowMs, doubling up to kWifiRoamWindowMaxMs.
 //     The doubling starts over kWifiApFailForgetMs after the last failed move.
@@ -553,8 +557,21 @@ class WifiJoin {
   }
 
   void apJoinFailed(const char *id, const uint8_t *bssid, uint32_t now) {
+    // The lowest count among the network's other access points in the last scan; none: 0.
+    const int c = find(id);
+    int lowest = -1;
+    for (uint8_t i = 0; c >= 0 && i < nAps_; i++) {
+      if (aps_[i].ssidLen != cands_[c].ssidLen || memcmp(aps_[i].ssid, cands_[c].ssid, cands_[c].ssidLen) != 0 ||
+          memcmp(aps_[i].bssid, bssid, 6) == 0) {
+        continue;
+      }
+      const int fails = apJoinFails(id, aps_[i].bssid);
+      lowest = lowest < 0 || fails < lowest ? fails : lowest;
+    }
+    const int most = (lowest < 0 ? 0 : lowest) + 1;
     ApFail &f = apGet(id, bssid, now);
-    f.joinFails += f.joinFails < 255 ? 1 : 0;
+    const int next = f.joinFails + 1 < most ? f.joinFails + 1 : most;
+    f.joinFails = static_cast<uint8_t>(next > 255 ? 255 : next);
   }
 
   // Also a failed join: an outage right after it does not start with the one that just refused.
@@ -587,10 +604,13 @@ class WifiJoin {
   }
 
   // Forgets what is too old to matter, every step, so no clock difference gets near its wrap.
+  // Refusals are the exception: they wait for a home network, and a wrap (49 days without one) only
+  // makes one last a few minutes longer.
   void expire(uint32_t now) {
+    const bool onHome = state_ == ST_CONNECTED && isHome(curRole_);
     for (uint8_t i = 0; i < kWifiApFailMax; i++) {
       ApFail &f = apFail_[i];
-      if (f.joinFails && now - f.at >= kWifiJoinFailKeepMs) {
+      if (f.joinFails && onHome && now - f.at >= kWifiJoinFailKeepMs) {
         f.joinFails = 0;
       }
       if (f.roamFails && now - f.roamAt >= kWifiApFailForgetMs) {

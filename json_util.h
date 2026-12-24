@@ -347,6 +347,10 @@ class JsonDataSink : public Stream {
 
   JsonDataSink() { buf_ = static_cast<char *>(malloc(kMaxObj)); }
 
+  // The end of data[] arrived: every object was handed over (except the `dropped` ones). A body cut
+  // short, whatever the transport said, or no buffer to read it with: false.
+  bool complete() const { return buf_ && state_ == kDone; }
+
   ~JsonDataSink() {
     free(buf_);
   }

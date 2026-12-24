@@ -209,6 +209,12 @@ inline bool hueStreamResource(const HueCreds &c, const char *resource, JsonObjFn
     LOG("Hue stream %s %d\n", resource, code);
     return false;
   }
+  if (!sink.complete()) {
+    // The connection ended early (or no memory): part of the list is no list. Register keeps the
+    // console's last complete one, and tries again at its normal interval.
+    LOG("Hue stream %s cut short after %d objects\n", resource, sink.objects);
+    return false;
+  }
   if (sink.overflow) {
     LOG("Hue stream %s: object overflow, %d dropped (over %u bytes)\n", resource, sink.dropped,
         static_cast<unsigned>(JsonDataSink::kMaxObj));
